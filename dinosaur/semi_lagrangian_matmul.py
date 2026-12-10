@@ -1709,7 +1709,10 @@ def _plan_channels(
   if not (
       num_channels > chunk_size
       and (
-          0 < limited_channel_start < num_channels
+          (
+              plan.limiter is not None
+              and 0 < limited_channel_start < num_channels
+          )
           or (
               trilinear_channel_start is not None
               and 0 < trilinear_channel_start < num_channels
@@ -2837,7 +2840,10 @@ def _map_channel_chunks(
   if num_channels <= chunk_size:
     return eval_chunk(f_buf, limited_channel_start, trilinear_channel_start)
 
-  if limited_channel_start == 0 and trilinear_channel_start in (None, 0):
+  if (
+      (plan.limiter is None or limited_channel_start == 0)
+      and trilinear_channel_start in (None, 0)
+  ):
     c_pad = _round_to_multiple(num_channels, chunk_size)
     f_pad = (
         jnp.pad(f_buf, [(0, c_pad - num_channels), (0, 0), (0, 0), (0, 0)])

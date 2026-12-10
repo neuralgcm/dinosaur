@@ -829,6 +829,89 @@ class MatmulInterpolationTest(parameterized.TestCase):
       semi_lagrangian.transport_wind_and_scalars(
           u, v, scalars[0], departure, coords.vertical, interpolator('gather')
       )
+    with self.assertRaisesRegex(ValueError, 'limited_scalar_start'):
+      semi_lagrangian.transport_wind_and_scalars(
+          u,
+          v,
+          scalars,
+          departure,
+          coords.vertical,
+          interpolator('gather'),
+          limited_scalar_start=-1,
+      )
+    with self.assertRaisesRegex(ValueError, 'low_order_scalar_start'):
+      semi_lagrangian.transport_wind_and_scalars(
+          u,
+          v,
+          scalars,
+          departure,
+          coords.vertical,
+          interpolator('gather'),
+          low_order_scalar_start=-1,
+      )
+
+  def test_unwindowed_linear_low_order_uses_unlimited_path(self):
+    """Unwindowed linear+limited transport keeps low_order_scalars unlimited."""
+    coords = coordinate_systems.CoordinateSystem(
+        spherical_harmonic.Grid.T21(),
+        sigma_coordinates.SigmaCoordinates.equidistant(4),
+    )
+    grid = coords.horizontal
+    layers = coords.vertical.layers
+    rng = np.random.RandomState(31)
+    shape = (layers,) + grid.nodal_shape
+    u = jnp.asarray(0.05 * rng.normal(size=shape), jnp.float32)
+    v = jnp.asarray(0.05 * rng.normal(size=shape), jnp.float32)
+    sigma_dot = jnp.asarray(
+        0.01 * rng.normal(size=(layers + 1,) + grid.nodal_shape), jnp.float32
+    )
+    scalars = jnp.asarray(
+        1.0 + np.abs(rng.normal(size=(4,) + shape)), jnp.float32
+    )
+    departure = semi_lagrangian.departure_points_3d(
+        u, v, sigma_dot, coords, dt=0.5, method='gather'
+    )
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, 'linear', 'quasi_monotone', method='matmul', max_lat_shift=None
+    )
+    calls = []
+    orig_interp = semi_lagrangian.interpolate_3d
+
+    def spy_interpolate_3d(*args, **kwargs):
+      calls.append(kwargs.get('limiter'))
+      return orig_interp(*args, **kwargs)
+
+    with mock.patch.object(
+        semi_lagrangian, 'interpolate_3d', side_effect=spy_interpolate_3d
+    ):
+      actual = semi_lagrangian.transport_wind_and_scalars(
+          u,
+          v,
+          scalars,
+          departure,
+          coords.vertical,
+          interpolator,
+          vertical_order='linear',
+          limited_scalar_start=2,
+          low_order_scalar_start=1,
+          max_vertical_shift=None,
+      )
+    # Calls: unlimited prefix [:5], limited suffix [5:], then unlimited
+    # trilinear companion for [4:] (not sliced from limited `out`).
+    self.assertEqual(calls, [None, 'quasi_monotone', None])
+    expected_low_order = semi_lagrangian.transport_scalar(
+        scalars[1:],
+        departure,
+        coords.vertical,
+        semi_lagrangian.GridInterpolator(
+            grid, 'linear', None, method='gather', max_lat_shift=None
+        ),
+        vertical_order='linear',
+        max_vertical_shift=None,
+    )
+    np.testing.assert_allclose(
+        actual.low_order_scalars, expected_low_order, rtol=1e-4, atol=1e-4
+    )
 
   def test_nodal_padding_and_orography_helpers(self):
     padded_grid = spherical_harmonic.Grid(

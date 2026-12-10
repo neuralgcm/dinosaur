@@ -843,7 +843,11 @@ def _interpolate_3d_mixed(
     if (
         order == 'linear'
         and vertical_order == 'linear'
-        and (limiter is None or trilinear_channel_start < eff_lim_start)
+        and (
+            limiter is None
+            or eff_lim_start >= c_total
+            or trilinear_channel_start >= c_total
+        )
     ):
       out_lin = out[trilinear_channel_start:]
     else:
@@ -1534,6 +1538,16 @@ def transport_wind_and_scalars(
     raise ValueError(
         'expected scalars of shape [scalars, layers, longitude_nodes,'
         f' latitude_nodes]; got {scalars.shape}'
+    )
+  if limited_scalar_start < 0:
+    raise ValueError(
+        'limited_scalar_start must be non-negative; got'
+        f' {limited_scalar_start}'
+    )
+  if low_order_scalar_start is not None and low_order_scalar_start < 0:
+    raise ValueError(
+        'low_order_scalar_start must be non-negative; got'
+        f' {low_order_scalar_start}'
     )
   lon_mesh, sin_lat_mesh = grid.nodal_mesh
   wind = cartesian_wind(u, v, lon_mesh, sin_lat_mesh)
