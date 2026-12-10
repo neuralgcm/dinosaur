@@ -259,6 +259,20 @@ class PlannerTest(parameterized.TestCase):
         block_length(47, True, block_bytes=lambda levels: 2, limit=1), 1
     )
 
+  def test_unlimited_plan_does_not_split_on_limited_channel_start(self):
+    # Unlimited mixed wind+scalar calls pass limited_channel_start=3 with
+    # plan.limiter=None; `_plan_channels` should keep a single unsplit scan.
+    plan, _ = self._plan('tpu', num_channels=8, limited_start=8, shift=2)
+    self.assertIsNone(plan.limiter)
+    with mock.patch.object(
+        type(plan),
+        'fits_budget',
+        lambda self, chunk, limited_start=0: chunk <= 4,
+    ):
+      channels = semi_lagrangian_matmul._plan_channels(plan, 3, None)
+    self.assertIsNone(channels.segments)
+    self.assertEqual(channels.chunk_size, 4)
+
 
 if __name__ == '__main__':
   absltest.main()

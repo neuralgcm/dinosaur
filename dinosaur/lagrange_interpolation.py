@@ -261,7 +261,7 @@ def target_platform(grid: spherical_harmonic.Grid) -> str:
   (the arrays are tracers).
   """
   mesh = grid.spmd_mesh
-  if mesh is not None:
+  if isinstance(mesh, jax.sharding.Mesh):
     platforms = {device.platform for device in mesh.devices.flat}
     if len(platforms) == 1:
       return platforms.pop()

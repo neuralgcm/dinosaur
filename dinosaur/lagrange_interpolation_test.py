@@ -181,6 +181,15 @@ class PlatformTest(absltest.TestCase):
             lagrange_interpolation.targets_tpu(grid), backend == 'tpu'
         )
 
+  def test_platform_with_abstract_mesh_falls_back_to_default_backend(self):
+    abstract_mesh = jax.sharding.AbstractMesh((1, 1, 1), ('z', 'x', 'y'))
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+        spmd_mesh=abstract_mesh,
+    )
+    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+      self.assertEqual(lagrange_interpolation.target_platform(grid), 'tpu')
+
 
 class ContractStencilTest(parameterized.TestCase):
 
