@@ -31,7 +31,6 @@ import numpy as np
 import tree_math
 
 if TYPE_CHECKING:
-  # `typing.Self` requires Python 3.11+.
   from typing_extensions import Self
 
 
