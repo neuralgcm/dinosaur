@@ -675,8 +675,9 @@ class IntegrationTest(absltest.TestCase):
     cases = [
         # (layers, z-shards, max_vertical_shift, vertical order)
         (32, 4, 6, 'cubic'),  # 8 levels per shard: exactly the halo width.
-        (20, 2, 6, 'cubic'),  # 10 levels per shard: not a multiple of 4.
-        (40, 4, 6, 'cubic'),  # interior shards with a ragged last block.
+        (20, 2, 6, 'cubic'),  # 10 levels per shard.
+        (36, 4, 6, 'cubic'),  # 9 levels per shard: odd (ragged block of 2).
+        (40, 4, 6, 'cubic'),  # 10 levels per shard across interior shards.
         (32, 4, 6, 'linear'),
         (32, 4, 2, 'cubic'),
     ]

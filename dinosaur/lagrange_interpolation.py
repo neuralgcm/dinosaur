@@ -261,7 +261,7 @@ def target_platform(grid: spherical_harmonic.Grid) -> str:
   (the arrays are tracers).
   """
   mesh = grid.spmd_mesh
-  if mesh is not None:
+  if isinstance(mesh, jax.sharding.Mesh):
     platforms = {device.platform for device in mesh.devices.flat}
     if len(platforms) == 1:
       return platforms.pop()
@@ -510,8 +510,8 @@ def horizontal_stencil(
   # only gather indices are wrapped.
   n_lon = grid.longitude_nodes
   lon0 = float(grid.nodal_axes[0][0])
-  lon_spacing = 2 * np.pi / n_lon
-  u_lon = (lon - lon0) / lon_spacing
+  inv_lon_spacing = n_lon / (2 * np.pi)
+  u_lon = (lon - lon0) * inv_lon_spacing
   lon_cell = jnp.floor(u_lon).astype(jnp.int32)
   alpha_lon = u_lon - lon_cell.astype(u_lon.dtype)
   lon_weights = _uniform_lagrange_weights_tuple(alpha_lon, order)
@@ -533,10 +533,13 @@ def horizontal_stencil(
     dot_prec = jax_numpy_utils.resolve_dot_precision(
         None, oh_lat, oh_lat, lhs_exact_in_bf16=True
     )
+    # Round nodes to `phi.dtype` before computing denominators so the
+    # precomputed reciprocals match `phi - packed[..., i]` (partition of unity).
+    phi_ext_nodes = phi_extended.astype(phi.dtype).astype(np.float64)
     cell_np = np.arange(c_min, c_max + 1, dtype=np.float64)
     if order == 'linear':
       lin_np = np.stack(
-          [phi_extended[:-1], 1.0 / np.diff(phi_extended), cell_np], axis=-1
+          [phi_ext_nodes[:-1], 1.0 / np.diff(phi_ext_nodes), cell_np], axis=-1
       )
       packed = jnp.dot(
           oh_lat, jnp.asarray(lin_np, dtype=phi.dtype), precision=dot_prec
@@ -548,7 +551,7 @@ def horizontal_stencil(
       if include_linear_fractions:
         alpha_lat = frac
     else:
-      nodes_np = [phi_extended[a : a + n_starts] for a in range(4)]
+      nodes_np = [phi_ext_nodes[a : a + n_starts] for a in range(4)]
       inv_den_np = [
           1.0 / math.prod(nodes_np[i] - nodes_np[j] for j in range(4) if j != i)
           for i in range(4)
