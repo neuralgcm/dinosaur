@@ -88,6 +88,7 @@ from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
 from jax import lax
+from jax.experimental import layout as jax_layout
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.extend import core
@@ -204,6 +205,16 @@ def _below(order: str) -> int:
 
 def _round_up(x: int, multiple: int) -> int:
   return -(-x // multiple) * multiple
+
+
+def _pin_layout(x: jax.Array) -> jax.Array:
+  """Asks XLA to store `x`, and its cotangent, with the last axis contiguous.
+
+  Left to itself, XLA often picks layouts that make the next transpose several
+  times slower.
+  """
+  layout = jax_layout.Layout(tuple(range(x.ndim)))
+  return jax_layout.with_layout_constraint(x, layout)
 
 
 def _pad_edge(x: jax.Array, axis: int, count: int) -> jax.Array:
@@ -411,31 +422,56 @@ class _Lift:
   def registers(self) -> int:
     return self.m * self.p
 
-  def __call__(self, x: jax.Array) -> jax.Array:
-    """[level, ..., lon] -> [..., m * p * 8, 128], padded with edge values."""
-    middle = x.shape[1:-1]
-    n = len(middle)
-    x = _pad_edge(x, 0, self.m * _SUBLANES - x.shape[0])
-    x = x.reshape((_SUBLANES, self.m) + middle + (self.lanes, self.p))
-    x = x.transpose(*range(2, n + 2), 1, n + 3, 0, n + 2)
-    x = _pad_edge(x, n + 3, _LANES - self.lanes)
-    return x.reshape(middle + (self.registers * _SUBLANES, _LANES))
+  def level_order(self, num_levels: int) -> np.ndarray:
+    """Which of `num_levels` levels is at every [sublane, m].
+
+    The last level pads the others. One level more than there are sublanes in
+    all registers takes sublane 0 of an additional register `m = M`, whose other
+    sublanes repeat register `m = 0`.
+    """
+    order = np.arange(_SUBLANES * self.m).reshape(_SUBLANES, self.m)
+    if num_levels > order.size:
+      order = np.concatenate([order, order[:, :1]], axis=1)
+      order[0, -1] = num_levels - 1
+    return np.minimum(order, num_levels - 1)
+
+  # Between fields and registers there are "columns" [row, lon, field * sublane
+  # * m]. This makes two transposes of large contiguous blocks, which are faster
+  # than a single one of small blocks, and leaves the reordering of longitudes
+  # for thinned rows to simple copies.
+
+  def to_columns(self, x: jax.Array) -> jax.Array:
+    """[field, level, lon, row] -> [row, lon, column]."""
+    order = self.level_order(x.shape[1]).ravel()
+    if not np.array_equal(order, np.arange(x.shape[1])):
+      x = x[:, order]
+    x = x.transpose(3, 2, 0, 1)
+    return _pin_layout(x.reshape(x.shape[:2] + (-1,)))
+
+  def from_columns(self, x: jax.Array) -> jax.Array:
+    """[row, lon, column] -> [field, level, lon, row]."""
+    x = _pin_layout(x).transpose(2, 1, 0)
+    x = x.reshape((-1, self.m * _SUBLANES) + x.shape[1:])
+    return x[:, : self.num_levels]
+
+  def to_registers(self, x: jax.Array, num_fields: int) -> jax.Array:
+    """[row, lon, column] -> [row, field, m * p * 8, 128]."""
+    x = _pin_layout(x)
+    shape = (x.shape[0], self.lanes, self.p, num_fields, _SUBLANES, -1)
+    x = x.reshape(shape).transpose(0, 3, 5, 2, 4, 1)
+    x = _pad_edge(x, 5, _LANES - self.lanes)
+    return x.reshape(x.shape[:2] + (-1, _LANES))
+
+  def from_registers(self, x: jax.Array) -> jax.Array:
+    """[row, field * m * p * 8, 128] -> [row, lon, column]."""
+    shape = (x.shape[0], -1, self.m, self.p, _SUBLANES, self.lanes)
+    x = x[..., : self.lanes].reshape(shape).transpose(0, 5, 3, 1, 4, 2)
+    return _pin_layout(x.reshape(x.shape[0], self.num_lons, -1))
 
   def levels(self, x: jax.Array) -> jax.Array:
     """[level, column] -> [m * column * 8, 128], alike in all lanes."""
-    level = np.arange(self.m) + self.m * np.arange(_SUBLANES)[:, np.newaxis]
-    x = x[np.minimum(level, x.shape[0] - 1)]  # [sublane, m, column]
-    x = x.transpose(1, 2, 0).reshape(-1, 1)
+    x = x[self.level_order(x.shape[0])].transpose(1, 2, 0).reshape(-1, 1)
     return jnp.broadcast_to(x, x.shape[:-1] + (_LANES,))
-
-  def inverse(self, x: jax.Array) -> jax.Array:
-    """[..., m * p * 8, 128] -> [level, ..., lon]."""
-    middle = x.shape[:-2]
-    n = len(middle)
-    x = x.reshape(middle + (self.m, self.p, _SUBLANES, _LANES))
-    x = x[..., : self.lanes].transpose(n + 2, n, *range(n), n + 3, n + 1)
-    x = x.reshape((_SUBLANES * self.m,) + middle + (self.num_lons,))
-    return x[: self.num_levels]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -446,9 +482,8 @@ class _KernelSource:
     channels: number of channels.
     limited_start: first limited channel.
     has_reference: whether the limiter has a bound reference.
-    extra_level: whether the source has one level more than the registers. It
-      takes sublane 0 of an additional register `m = M`, whose other
-      sublanes repeat register `m = 0`.
+    extra_level: whether the source has one level more than the registers, see
+      `_Lift.level_order`.
     num_nodes: number of vertical nodes.
     table_columns: number of columns of the `_level_table`.
     order: vertical order.
@@ -1929,7 +1964,7 @@ def _run_kernel(
     block: _Block,
     interpret: bool,
 ) -> list[jax.Array]:
-  """Interpolates all arrival rows, giving [channel, level, row, lon].
+  """Interpolates all arrival rows, giving [channel, level, lon, row].
 
   Args:
     sources: the fields.
@@ -1940,24 +1975,13 @@ def _run_kernel(
     interpret: whether to run the Pallas interpreter.
   """
   lift = layout.lift
-  num_rows = lat_table.shape[0]
 
   def lift_source(source: _Source) -> jax.Array:
     """[step, channel * M * P * 8, 128]."""
-    x = source.values.transpose(1, 0, 3, 2)  # [level, channel, row, lon]
+    x = lift.to_columns(source.values)
     x = _source_steps(x, layout, block.row_origin)
-    y = lift(x[: lift.m * _SUBLANES])
-    shape = y.shape[:2]
-    if x.shape[0] > lift.m * _SUBLANES:
-      y = y.reshape(shape + (lift.m, lift.p, _SUBLANES, _LANES))
-      last = x[-1].reshape(shape + (lift.lanes, lift.p, 1))
-      last = last.transpose(0, 1, 3, 4, 2)
-      last = jnp.pad(last, [(0, 0)] * 4 + [(0, _LANES - lift.lanes)])
-      last = jnp.concatenate([last, y[:, :, 0, :, 1:]], axis=-2)
-      y = jnp.concatenate([y, last[:, :, jnp.newaxis]], axis=2)
-    return y.transpose(1, 0, *range(2, y.ndim)).reshape(
-        layout.num_steps, -1, _LANES
-    )
+    x = lift.to_registers(x, source.values.shape[0])
+    return x.reshape(layout.num_steps, -1, _LANES)
 
   vertical = []
   for source, static in zip(sources, layout.sources):
@@ -1976,9 +2000,8 @@ def _run_kernel(
       queries,
       jax.tree.map(lax.stop_gradient, tables),
   )
-  channels = sum(s.channels for s in layout.sources)
-  result = lift.inverse(result.reshape(num_rows, channels, -1, _LANES))
-  result = result.transpose(2, 0, 1, 3)  # [channel, level, row, lon]
+  result = _from_thinned_order(lift.from_registers(result), layout.segments)
+  result = lift.from_columns(result)
   ends = np.cumsum([s.channels for s in layout.sources])
   return [
       result[end - s.channels : end] for end, s in zip(ends, layout.sources)
@@ -2053,76 +2076,52 @@ def _kept_lons(segments: Sequence[_Segment]) -> np.ndarray:
 def _source_steps(
     x: jax.Array, layout: _KernelLayout, row_origin: int
 ) -> jax.Array:
-  """Source rows `[..., row, lon]` in the order the kernel reads them.
+  """Source rows [row, lon, column] in the order the kernel reads them.
 
   Row 0 of `x` is `row_origin` rows from the first arrival row.
   """
-  n_rows, n_lon = x.shape[-2:]
+  n_rows, n_lon, _ = x.shape
   first = -row_origin - layout.lat_shift - _below(layout.order)
-  leading = [(0, 0)] * (x.ndim - 2)
   steps = []
   for segment in layout.segments:
     start = segment.start + first
     stop = segment.stop + first + layout.window_rows - 1
-    y = x[..., max(start, 0) : min(stop, n_rows), :]
+    y = x[max(start, 0) : min(stop, n_rows)]
     # Rows beyond the pole halo belong to windows but to no stencil.
-    pad = (max(-start, 0), max(stop - n_rows, 0))
-    y = jnp.pad(y, leading + [pad, (0, 0)])
+    y = jnp.pad(y, [(max(-start, 0), max(stop - n_rows, 0)), (0, 0), (0, 0)])
     stride = n_lon // segment.kept_lons
     if stride > 1:
-      y = jnp.concatenate([y[..., ::stride]] * stride, axis=-1)
+      y = jnp.concatenate([y[:, ::stride]] * stride, axis=1)
     steps.append(y)
-  return jnp.concatenate(steps, axis=-2)
-
-
-def _lift_queries(
-    x: jax.Array, segments: Sequence[_Segment], lift: _Lift
-) -> jax.Array:
-  """[level, lon, row] -> [row, m * p * 8, 128], ordered for thinned sources.
-
-  In a row whose sources keep every q-th of n * q longitudes, longitude
-  `i * q + r` moves to `r * n + i`, for i < n and r < q. This is done in the
-  same transpose as the lift, since every transpose is slow.
-  """
-  x = _pad_edge(x, 0, lift.m * _SUBLANES - x.shape[0])
-  parts = []
-  for segment in segments:
-    y = x[..., segment.start : segment.stop]
-    kept_lons, rows = segment.kept_lons, y.shape[-1]
-    if kept_lons % lift.p:  # Takes two transposes.
-      y = y.reshape(y.shape[0], kept_lons, -1, rows).swapaxes(1, 2)
-      kept_lons = lift.num_lons
-    shape = (_SUBLANES, lift.m, kept_lons // lift.p, lift.p, -1, rows)
-    y = y.reshape(shape).transpose(5, 1, 3, 0, 4, 2)
-    parts.append(y.reshape(rows, lift.registers * _SUBLANES, lift.lanes))
-  y = jnp.concatenate(parts)
-  return _pad_edge(y, 2, _LANES - lift.lanes)
+  return jnp.concatenate(steps)
 
 
 def _to_thinned_order(x: jax.Array, segments: Sequence[_Segment]) -> jax.Array:
-  """Orders `x` [..., row, lon] for thinned sources, as `_lift_queries`."""
-  parts = []
-  for segment in segments:
-    y = x[..., segment.start : segment.stop, :]
-    if segment.kept_lons < y.shape[-1]:
-      shape = y.shape[:-1] + (segment.kept_lons, -1)
-      y = y.reshape(shape).swapaxes(-1, -2).reshape(y.shape)
-    parts.append(y)
-  return jnp.concatenate(parts, axis=-2)
+  """Orders `x` [row, lon, column] as the queries of thinned sources.
+
+  In a row whose sources keep every q-th of n * q longitudes, longitude
+  `i * q + r` moves to `r * n + i`, for i < n and r < q.
+  """
+  return _reorder_longitudes(x, segments, lambda kept_lons: (kept_lons, -1))
 
 
 def _from_thinned_order(
     x: jax.Array, segments: Sequence[_Segment]
 ) -> jax.Array:
   """Undoes `_to_thinned_order`."""
+  return _reorder_longitudes(x, segments, lambda kept_lons: (-1, kept_lons))
+
+
+def _reorder_longitudes(x, segments, shape_of_lons) -> jax.Array:
+  """Transposes the longitudes of each segment, seen as a matrix."""
   parts = []
   for segment in segments:
-    y = x[..., segment.start : segment.stop, :]
-    if segment.kept_lons < y.shape[-1]:
-      shape = y.shape[:-1] + (-1, segment.kept_lons)
-      y = y.reshape(shape).swapaxes(-1, -2).reshape(y.shape)
+    y = x[segment.start : segment.stop]
+    if segment.kept_lons < x.shape[1]:
+      shape = (y.shape[0], *shape_of_lons(segment.kept_lons), y.shape[2])
+      y = _pin_layout(y.reshape(shape).swapaxes(1, 2).reshape(y.shape))
     parts.append(y)
-  return jnp.concatenate(parts, axis=-2)
+  return jnp.concatenate(parts)
 
 
 #  =============================================================================
@@ -2319,15 +2318,18 @@ def _interpolate_block(
   layout = _kernel_layout(
       sources, num_levels, grid, order, lat_shift, level_shift, segments
   )
-  results = _run_kernel(
+  columns = _to_thinned_order(
+      layout.lift.to_columns(jnp.stack(queries)), segments
+  )
+  queries = layout.lift.to_registers(columns, len(queries))
+  return _run_kernel(
       sources,
-      _Queries(*(_lift_queries(x, segments, layout.lift) for x in queries)),
+      _Queries(*(queries[:, n] for n in range(queries.shape[1]))),
       lat_table,
       layout,
       block,
       interpret=not lagrange_interpolation.targets_tpu(grid),
   )
-  return [_from_thinned_order(x, segments).swapaxes(2, 3) for x in results]
 
 
 #  Two-dimensional interpolation. For a single level the kernel would leave most
@@ -2439,8 +2441,8 @@ def _interpolate_bands(
   )
   offsets = [strides.index(n_lon // band.kept_lons) for band in bands]
   source_rows += np.array(offsets)[:, np.newaxis] * values.shape[-1]
-  fields = lift(thinned[:, source_rows].swapaxes(0, 1))
-  fields = fields.swapaxes(0, 1)  # [step, channel, m * p * 8, 128]
+  fields = lift.to_columns(thinned[:, source_rows].swapaxes(2, 3))
+  fields = lift.to_registers(fields, channels)
 
   queries = _kernel_queries(
       grid,
@@ -2451,10 +2453,10 @@ def _interpolate_bands(
       order,
       lat_shift,
   )
-  queries = [
-      lift(_to_thinned_order(x[0].T, block.segments)[arrival_rows])
-      for x in (queries.lon, queries.lat)
-  ]
+  queries = jnp.concatenate([queries.lon, queries.lat])  # [query, lon, row]
+  queries = _to_thinned_order(queries.T, block.segments)
+  queries = lift.to_columns(queries[arrival_rows].transpose(3, 0, 2, 1))
+  queries = lift.to_registers(queries, 2)
   lat_table = _latitude_table(grid, order, block.rows, lat_shift, lon.dtype)
   tables = (
       jax.vmap(lift.levels, in_axes=1)(lat_table[arrival_rows]),
@@ -2465,15 +2467,14 @@ def _interpolate_bands(
       layout,
       not lagrange_interpolation.targets_tpu(grid),
       [fields.reshape(layout.num_steps, -1, _LANES)],
-      _Queries(*queries, sigma=jnp.zeros_like(queries[0])),
+      _Queries(queries[:, 0], queries[:, 1], jnp.zeros_like(queries[:, 0])),
       jax.tree.map(lax.stop_gradient, tables),
   )
-  # [band, row, channel, lon]
-  result = lift.inverse(result.reshape(num_rows, channels, -1, _LANES))
-  result = result.reshape(-1, channels, n_lon)
+  # [channel, band, lon, row]
+  result = lift.from_columns(lift.from_registers(result))
+  result = result.transpose(1, 3, 2, 0).reshape(-1, n_lon, channels)
   kept = np.flatnonzero((starts + np.arange(num_rows) < stops).ravel())
-  result = result[kept].swapaxes(0, 1)
-  return _from_thinned_order(result, block.segments).swapaxes(1, 2)
+  return _from_thinned_order(result[kept], block.segments).T
 
 
 def _local_segments(

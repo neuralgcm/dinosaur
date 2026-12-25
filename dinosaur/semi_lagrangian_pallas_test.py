@@ -424,7 +424,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
       np.testing.assert_allclose(a, b, atol=1e-3 * np.std(b))
 
-  @parameterized.parameters(dict(), dict(tpu_only=True, n_lon=128, levels=11))
+  @parameterized.parameters(
+      dict(), dict(levels=9), dict(tpu_only=True, n_lon=128, levels=11)
+  )
   def test_midpoint_winds(self, n_lon=32, levels=8, tpu_only=False):
     if tpu_only and jax.default_backend() != 'tpu':
       self.skipTest('compiles slowly for the interpreter')
