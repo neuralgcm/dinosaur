@@ -326,6 +326,48 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         expected,
     )
 
+  @parameterized.named_parameters(
+      dict(testcase_name='one_level', levels=1, limiter='quasi_monotone'),
+      dict(testcase_name='levels', levels=3, order='linear', shift=1),
+      dict(testcase_name='clamped', levels=1, n_lon=64, cells=4),
+  )
+  def test_two_dimensional(
+      self,
+      levels,
+      order='cubic',
+      limiter=None,
+      n_lon=32,
+      cells=1.5,
+      shift=2,
+  ):
+    grid = _grid(n_lon, n_lon // 2)
+    fields, (lon, sin_lat, _), _ = _setup(grid, 8, 2, cells=cells)
+    inputs = (fields[:, :levels], lon[:levels], sin_lat[:levels])
+
+    def interpolate(fields, grid, queries, method='gather'):
+      return semi_lagrangian._interpolate_2d_multi(
+          fields,
+          grid,
+          *queries,
+          order=order,
+          limiter=limiter,
+          method=method,
+          max_lat_shift=shift,
+      )
+
+    def pallas(inputs):
+      if levels == 1:  # Without an axis of levels.
+        fields, *queries = inputs
+        queries = [x[0] for x in queries]
+        return interpolate(fields[:, 0], grid, queries, 'pallas')[:, None]
+      return interpolate(inputs[0], grid, inputs[1:], 'pallas')
+
+    self._check_values_and_gradients(
+        lambda x: _reference(interpolate, x[0], grid, x[1:], shift),
+        pallas,
+        inputs,
+    )
+
   @parameterized.parameters(
       dict(mode='forward'),
       dict(mode='reverse'),

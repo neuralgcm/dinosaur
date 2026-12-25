@@ -134,6 +134,34 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
     self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
 
+  @parameterized.parameters(
+      dict(z=2, x=2, y=2, levels=1), dict(z=2, x=1, y=4, levels=4)
+  )
+  def test_two_dimensional(self, z, x, y, levels):
+    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    fields, (lon, sin_lat, _), _ = semi_lagrangian_pallas_test._setup(
+        grid, 8, 1, cells=2.5
+    )
+    inputs = (fields[:, :levels], lon[:levels], sin_lat[:levels])
+    weights = np.random.default_rng(2).standard_normal(inputs[0].shape)
+    weights = jnp.asarray(weights, jnp.float32)
+
+    def run(grid):
+      @jax.jit
+      def values_and_gradients(fields, *queries):
+        values, vjp = jax.vjp(
+            lambda f, *q: semi_lagrangian_pallas.interpolate_2d_grid_levels(
+                f, grid, *q, order='cubic', limiter=None, max_lat_shift=2
+            ),
+            fields,
+            *queries,
+        )
+        return values, vjp(weights)
+
+      return values_and_gradients(*inputs)
+
+    self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
+
   def test_midpoint_winds(self):
     grid = semi_lagrangian_pallas_test._grid(32, 16)
     fields, queries, _ = semi_lagrangian_pallas_test._setup(

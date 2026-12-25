@@ -246,8 +246,8 @@ def _resolve_interpolation_method(
   return 'gather'
 
 
-def _windowed_3d_module(resolved_method: str):
-  """Module with the windowed 3-D kernels of 'matmul' or 'pallas'."""
+def _windowed_module(resolved_method: str):
+  """Module with the windowed interpolation of 'matmul' or 'pallas'."""
   if resolved_method == 'pallas':
     # Imported on use: Pallas is an experimental part of JAX.
     from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
@@ -271,8 +271,6 @@ def _interpolate_2d_multi(
   lagrange_interpolation.validate_limiter(limiter)
   validate_window_shift('max_lat_shift', max_lat_shift)
   resolved = _resolve_interpolation_method(method, grid)
-  if resolved == 'pallas':
-    resolved = 'matmul'  # There is no 2-D kernel.
   fields = jnp.asarray(fields)
   lon = jnp.asarray(lon)
   sin_lat = jnp.asarray(sin_lat)
@@ -281,6 +279,21 @@ def _interpolate_2d_multi(
         f'expected field with trailing shape {grid.nodal_shape}; got'
         f' {fields.shape}'
     )
+
+  if resolved == 'pallas':
+    levels = fields.shape[1:-2]
+    if lon.shape == levels + grid.nodal_shape and max_lat_shift is not None:
+      out = _windowed_module(resolved).interpolate_2d_grid_levels(
+          fields.reshape((fields.shape[0], -1) + grid.nodal_shape),
+          grid,
+          lon.reshape((-1,) + grid.nodal_shape),
+          sin_lat.reshape((-1,) + grid.nodal_shape),
+          order=order,
+          limiter=limiter,
+          max_lat_shift=max_lat_shift,
+      )
+      return out.reshape(fields.shape)
+    resolved = 'matmul'
 
   if fields.ndim == 3:
     # [C, nx, ny] with lon [*points]
@@ -670,7 +683,7 @@ def interpolate_3d(
   elif lagrange_interpolation.is_windowed_3d(
       lon, grid, max_lat_shift, max_vertical_shift
   ):
-    out_4d, _ = _windowed_3d_module(resolved).interpolate_3d_grid(
+    out_4d, _ = _windowed_module(resolved).interpolate_3d_grid(
         fields_4d,
         grid,
         lon,
@@ -805,7 +818,7 @@ def _interpolate_3d_mixed(
           lon, grid, max_lat_shift, max_vertical_shift
       )
   ):
-    return _windowed_3d_module(resolved).interpolate_3d_grid(
+    return _windowed_module(resolved).interpolate_3d_grid(
         fields_4d,
         grid,
         lon,
@@ -1195,7 +1208,7 @@ def departure_points_3d(
       sigma_mid = (sigma_arrival + sigma_departure) / 2
       lon_mid, sin_lat_mid = cartesian_to_lon_sin_lat(midpoint)
       if use_fused_matmul:
-        module = _windowed_3d_module(resolved_mid_method)
+        module = _windowed_module(resolved_mid_method)
         wind_mid, sigma_dot_mid = (
             module.interpolate_3d_wind_and_sigma_dot(
                 wind,
