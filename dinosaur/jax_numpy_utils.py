@@ -137,8 +137,6 @@ def accurate_log(x: jax.Array) -> jax.Array:
 
   The default float32 log on TPU has relative errors of up to 3e-4.
   """
-  if not hasattr(lax, 'AccuracyMode'):  # older versions of JAX
-    return jnp.log(x)
   return lax.log(x, accuracy=lax.AccuracyMode.HIGHEST)
 
 
