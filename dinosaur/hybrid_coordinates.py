@@ -18,15 +18,18 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+from typing import Any, Callable
 
 import dinosaur
 from dinosaur import jax_numpy_utils
 from dinosaur import sigma_coordinates
+from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
 from jax import lax
 import jax.numpy as jnp
 import numpy as np
+import tree_math
 
 
 Array = typing.Array
@@ -47,11 +50,24 @@ def _slice_shape_along_axis(
   return tuple(x_shape)
 
 
+def column_coefficients(x: Array) -> Array:
+  """Makes per-level coefficients broadcast against `[level, lon, lat]` arrays.
+
+  Args:
+    x: coefficients of shape `[level]` (`HybridCoordinates`), or already of
+      shape `[level, lon | 1, lat | 1]` (`SpatialHybridLevels`).
+
+  Returns:
+    Coefficients with three dimensions.
+  """
+  return x[:, np.newaxis, np.newaxis] if x.ndim == 1 else x
+
+
 @jax.named_call
 def cumulative_integral_over_pressure(
     x: Array,
     surface_pressure: Array,
-    coordinates: HybridCoordinates,
+    coordinates: HybridCoordinates | SpatialHybridLevels,
     axis: int = -3,
     downward: bool = True,
     cumsum_method: str = 'dot',
@@ -63,10 +79,10 @@ def cumulative_integral_over_pressure(
         '`x.shape[axis]` must be equal to `coordinates.layers`;'
         f'got {x.shape[axis]} and {coordinates.layers}.'
     )
-  a_thickness = coordinates.pressure_thickness
-  b_thickness = coordinates.sigma_thickness
-  a_thickness = a_thickness.astype(x.dtype)[:, np.newaxis, np.newaxis]
-  b_thickness = b_thickness.astype(x.dtype)[:, np.newaxis, np.newaxis]
+  a_thickness = column_coefficients(coordinates.pressure_thickness)
+  b_thickness = column_coefficients(coordinates.sigma_thickness)
+  a_thickness = a_thickness.astype(x.dtype)
+  b_thickness = b_thickness.astype(x.dtype)
   dp = a_thickness + b_thickness * surface_pressure
   xdp = x * dp
   if downward:
@@ -83,7 +99,7 @@ def cumulative_integral_over_pressure(
 def integral_over_pressure(
     x: Array,
     surface_pressure: Array,
-    coordinates: HybridCoordinates,
+    coordinates: HybridCoordinates | SpatialHybridLevels,
     axis: int = -3,
     keepdims: bool = True,
     ) -> jax.Array:
@@ -93,6 +109,9 @@ def integral_over_pressure(
         '`x.shape[axis]` must be equal to `coordinates.layers`;'
         f'got {x.shape[axis]} and {coordinates.layers}.'
     )
+  if isinstance(coordinates, SpatialHybridLevels):
+    dp = coordinates.layer_thickness(surface_pressure).astype(x.dtype)
+    return (x * dp).sum(axis=axis, keepdims=keepdims)
   x_axes = range(x.ndim)
   da = coordinates.pressure_thickness.astype(x.dtype)
   db = coordinates.sigma_thickness.astype(x.dtype)
@@ -670,3 +689,154 @@ class HybridCoordinates:
     interpolated_bounds[0] = 0.0
     interpolated_bounds[-1] = 1.0
     return sigma_coordinates.SigmaCoordinates(interpolated_bounds)
+
+
+@tree_math.struct
+class SpatialHybridLevels:
+  """Hybrid levels whose coefficients vary horizontally.
+
+  The pressure of layer interface `k` is
+
+    p[k](x, y, t) = a[k](x, y) + b[k](x, y) * ps(x, y, t)
+
+  with coefficients that are constant in time. Unlike `HybridCoordinates`,
+  this is a pytree of arrays rather than static metadata, so the coefficients
+  can be learned: they can be traced, differentiated and passed through
+  `jax.jit`. Dynamical cores use it alongside a horizontally uniform
+  `HybridCoordinates`, which provides the reference levels of the
+  semi-implicit terms; see `PrimitiveEquationsHybrid.spatial_levels`.
+
+  Interfaces are not isobaric even where `ps` is uniform, so horizontal
+  derivatives of the coefficients enter the pressure gradient force and the
+  mass flux. They are stored instead of being recomputed from the nodal values
+  because the two must be consistent: use `from_modal_parameters` (or
+  `from_uniform`), which evaluates them together.
+
+  Requirements, which are not checked because the values may be traced:
+    - the model top is isobaric: `a[0]` is horizontally uniform and `b[0] = 0`;
+    - the lowest interface is the surface: `a[-1] = 0` and `b[-1] = 1`;
+    - layers have positive thickness for every surface pressure that occurs.
+
+  Attributes:
+    a_boundaries: offset coefficients at interfaces, ordered from the top of
+      the atmosphere, of shape `[layers + 1, lon | 1, lat | 1]`.
+    b_boundaries: slope coefficients at interfaces, of the same shape.
+    cos_lat_grad_a: `cos(lat) ∇a` as a `(lon, lat)` pair of arrays of the same
+      shape as `a_boundaries`.
+    cos_lat_grad_b: `cos(lat) ∇b`, likewise.
+  """
+
+  a_boundaries: Array
+  b_boundaries: Array
+  cos_lat_grad_a: tuple[Array, Array]
+  cos_lat_grad_b: tuple[Array, Array]
+
+  @classmethod
+  def from_uniform(cls, levels: HybridCoordinates) -> SpatialHybridLevels:
+    """Creates levels equivalent to horizontally uniform hybrid coordinates."""
+    a = jnp.asarray(levels.a_boundaries)[:, np.newaxis, np.newaxis]
+    b = jnp.asarray(levels.b_boundaries)[:, np.newaxis, np.newaxis]
+    zeros = jnp.zeros_like(a)
+    return cls(
+        a_boundaries=a,  # pyrefly: ignore[unexpected-keyword]
+        b_boundaries=b,  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_a=(zeros, zeros),  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_b=(zeros, zeros),  # pyrefly: ignore[unexpected-keyword]
+    )
+
+  @classmethod
+  def from_modal_parameters(
+      cls,
+      coefficients_fn: Callable[[Any], tuple[Array, Array]],
+      modal_parameters: Any,
+      grid: spherical_harmonic.Grid,
+  ) -> SpatialHybridLevels:
+    """Creates levels from a pointwise function of band-limited parameters.
+
+    The parameters are transformed to nodal space and mapped to coefficients;
+    gradients follow from the spectral gradient of the parameters and the
+    chain rule. They are hence exact however nonlinear `coefficients_fn` is,
+    which lets it enforce the requirements on the coefficients (e.g. positive
+    thicknesses via a softmax) without truncation spoiling them.
+
+    Args:
+      coefficients_fn: function mapping parameters in nodal space to the
+        coefficients `(a, b)` at layer interfaces, both of shape
+        `[layers + 1, lon, lat]`. It must act on each horizontal location
+        independently, and not otherwise depend on location.
+      modal_parameters: pytree of arrays of shape `[..., *grid.modal_shape]`.
+      grid: horizontal grid.
+
+    Returns:
+      The corresponding levels.
+    """
+    leaves, treedef = jax.tree_util.tree_flatten(modal_parameters)
+    nodal = treedef.unflatten([grid.to_nodal(x) for x in leaves])
+    modal_gradients = [grid.cos_lat_grad(x, clip=False) for x in leaves]
+    gradients = []
+    for i in range(2):
+      tangents = treedef.unflatten(
+          [grid.to_nodal(gradient[i]) for gradient in modal_gradients]
+      )
+      (a, b), gradient = jax.jvp(coefficients_fn, (nodal,), (tangents,))
+      gradients.append(gradient)
+    (grad_a_lon, grad_b_lon), (grad_a_lat, grad_b_lat) = gradients
+    return cls(
+        a_boundaries=a,  # pyrefly: ignore[unexpected-keyword]
+        b_boundaries=b,  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_a=(grad_a_lon, grad_a_lat),  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_b=(grad_b_lon, grad_b_lat),  # pyrefly: ignore[unexpected-keyword]
+    )
+
+  def scale_pressure(self, factor: typing.Numeric) -> SpatialHybridLevels:
+    """Returns levels with the units of pressure rescaled by `factor`."""
+    return SpatialHybridLevels(
+        a_boundaries=self.a_boundaries * factor,  # pyrefly: ignore[unexpected-keyword]
+        b_boundaries=self.b_boundaries,  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_a=tuple(x * factor for x in self.cos_lat_grad_a),  # pyrefly: ignore[unexpected-keyword]
+        cos_lat_grad_b=self.cos_lat_grad_b,  # pyrefly: ignore[unexpected-keyword]
+    )
+
+  @property
+  def layers(self) -> int:
+    return self.a_boundaries.shape[0] - 1
+
+  @property
+  def pressure_thickness(self) -> jax.Array:
+    """Returns thickness of the pressure part of each layer."""
+    return jax_numpy_utils.diff(self.a_boundaries, axis=0)
+
+  @property
+  def sigma_thickness(self) -> jax.Array:
+    """Returns thickness of the sigma part of each layer."""
+    return jax_numpy_utils.diff(self.b_boundaries, axis=0)
+
+  def pressure_boundaries(self, surface_pressure: typing.Numeric) -> jax.Array:
+    """Returns pressure at the boundaries of each layer."""
+    return self.a_boundaries + self.b_boundaries * surface_pressure
+
+  def pressure_centers(self, surface_pressure: typing.Numeric) -> jax.Array:
+    """Returns pressure at the center of each layer."""
+    boundaries = self.pressure_boundaries(surface_pressure)
+    return (boundaries[1:] + boundaries[:-1]) / 2
+
+  def layer_thickness(self, surface_pressure: typing.Numeric) -> jax.Array:
+    """Returns thickness of each layer in pressure units."""
+    return self.pressure_thickness + self.sigma_thickness * surface_pressure
+
+  def cos_lat_grad_pressure(
+      self, surface_pressure: typing.Numeric
+  ) -> tuple[jax.Array, jax.Array]:
+    """Returns `cos(lat) ∇p` at layer boundaries due to the coefficients only.
+
+    This is the gradient at fixed surface pressure, `∇a + ps ∇b`. The total
+    gradient additionally includes `b ∇ps`.
+
+    Args:
+      surface_pressure: nodal surface pressure.
+    """
+    lon, lat = (
+        grad_a + grad_b * surface_pressure
+        for grad_a, grad_b in zip(self.cos_lat_grad_a, self.cos_lat_grad_b)
+    )
+    return lon, lat

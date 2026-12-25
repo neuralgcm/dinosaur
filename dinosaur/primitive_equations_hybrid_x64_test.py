@@ -30,6 +30,7 @@ from dinosaur import primitive_equations_states
 from dinosaur import scales
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
+from dinosaur import time_integration
 from dinosaur import units
 from dinosaur import xarray_utils
 import jax
@@ -62,21 +63,32 @@ def simmons_burridge_reference_tendencies(
   so the comparison isolates the vertical discretization.
   """
   grid = equation.coords.horizontal
-  levels = equation.nondim_levels
   physics_specs = equation.physics_specs
   R, kappa = physics_specs.R, physics_specs.kappa
-  a, b = levels.a_boundaries, levels.b_boundaries
-  db = np.diff(b)[:, np.newaxis, np.newaxis]
+  a_ref, b_ref = (
+      x[:, np.newaxis, np.newaxis]
+      for x in (
+          equation.nondim_levels.a_boundaries,
+          equation.nondim_levels.b_boundaries,
+      )
+  )
+  spatial_levels = equation.nondim_spatial_levels
+  if spatial_levels is None:
+    a, b = a_ref, b_ref
+    grad_a = grad_b = (0.0, 0.0)
+  else:
+    a, b = spatial_levels.a_boundaries, spatial_levels.b_boundaries
+    grad_a = spatial_levels.cos_lat_grad_a
+    grad_b = spatial_levels.cos_lat_grad_b
+  # only fields that do not depend on the vertical coordinate are used
   aux = primitive_equations.compute_diagnostic_state_hybrid(
       state, equation.nondim_coords
   )
   surface_pressure = jnp.exp(grid.to_nodal(state.log_surface_pressure))
 
-  def coefficients(ps):
-    """Returns the S&B layer coefficients for surface pressure `ps`."""
-    # layer thickness, ln(p_{k+1/2} / p_{k-1/2}), alpha_k, and the weight of
-    # grad(ln ps) in the discrete grad(ln p_k) (S&B eqs. 2.10-2.11)
-    p_half = a[:, np.newaxis, np.newaxis] + b[:, np.newaxis, np.newaxis] * ps
+  def coefficients(p_half):
+    """Returns the S&B layer coefficients for interface pressures."""
+    # layer thickness, ln(p_{k+1/2} / p_{k-1/2}) and alpha_k (S&B eq. 2.10)
     dp = p_half[1:] - p_half[:-1]
     p_top = p_half[:-1]
     # The log ratio is unused for a p = 0 model top, where this adopts the
@@ -85,18 +97,30 @@ def simmons_burridge_reference_tendencies(
     safe_ratio = p_half[1:] / jnp.where(p_top > 0, p_top, 1.0)
     dlnp = jnp.where(p_top > 0, jnp.log(safe_ratio), 0.0)
     alpha = 1 - p_top / dp * dlnp
-    weight = dlnp * b[:-1, np.newaxis, np.newaxis] + alpha * db
-    return dp, dlnp, alpha, weight
+    return dp, dlnp, alpha
 
-  dp, dlnp, alpha, weight = coefficients(surface_pressure)
+  def grad_log_pressure(grad_p, dp, dlnp, alpha):
+    """Returns the discrete grad(ln p_k) (S&B eq. 2.11)."""
+    return (dlnp * grad_p[:-1] + alpha * (grad_p[1:] - grad_p[:-1])) / dp
+
+  dp, dlnp, alpha = coefficients(a + b * surface_pressure)
+  # total cos(lat) grad(p) at interfaces
+  grad_p = [
+      da + surface_pressure * (db + b * grad_log_sp)
+      for da, db, grad_log_sp in zip(grad_a, grad_b, aux.cos_lat_grad_log_sp)
+  ]
+  grad_ln_p = [grad_log_pressure(x, dp, dlnp, alpha) for x in grad_p]
   divergence = aux.divergence
-  u_dot_grad_log_sp = aux.u_dot_grad_log_sp
+
+  def u_dot(vector):
+    return grid.sec2_lat * sum(x * y for x, y in zip(aux.cos_lat_u, vector))
+
   # div(v dp) per layer, its cumulative sum and the interface mass flux
   # eta_dot dp/deta (S&B eqs. 2.5-2.6).
-  mass_divergence = dp * divergence + db * surface_pressure * u_dot_grad_log_sp
+  mass_divergence = dp * divergence + u_dot([x[1:] - x[:-1] for x in grad_p])
   cumulative = jnp.cumsum(mass_divergence, axis=0)
   total = cumulative[-1:]
-  mass_flux = b[:, np.newaxis, np.newaxis] * total - jnp.concatenate(
+  mass_flux = b * total - jnp.concatenate(
       [jnp.zeros_like(total), cumulative]
   )
 
@@ -108,7 +132,7 @@ def simmons_burridge_reference_tendencies(
 
   # omega / p (S&B eq. 2.13), thermodynamic equation
   omega_over_p = (
-      surface_pressure / dp * weight * u_dot_grad_log_sp
+      u_dot(grad_ln_p)
       - (dlnp * (cumulative - mass_divergence) + alpha * mass_divergence) / dp
   )
   temperature = equation.T_ref + aux.temperature_variation
@@ -141,34 +165,40 @@ def simmons_burridge_reference_tendencies(
       )
       + modal
   )
-  # hydrostatic geopotential above the surface (S&B eq. 2.9) and the
-  # coefficient of grad(ln ps) in the pressure-gradient force (eq. 2.11)
+  # hydrostatic geopotential above the surface (S&B eq. 2.9)
   t_dlnp = virtual_temperature * dlnp
   geopotential = R * (
       jnp.cumsum(t_dlnp[::-1], axis=0)[::-1]
       - t_dlnp
       + alpha * virtual_temperature
   )
-  pgf_coefficient = R * virtual_temperature / dp * weight * surface_pressure
-  dp_ref, _, _, weight_ref = coefficients(equation.p_s_ref)
+  # coefficient of grad(ln ps) in the reference pressure-gradient force
   pgf_coefficient_ref = (
-      R * equation.T_ref / dp_ref * weight_ref * equation.p_s_ref
+      R
+      * equation.T_ref
+      * grad_log_pressure(
+          b_ref * equation.p_s_ref,
+          *coefficients(a_ref + b_ref * equation.p_s_ref),
+      )
   )
   # momentum equations in vector-invariant form
   sec2_lat = grid.sec2_lat
   cos_lat_u, cos_lat_v = aux.cos_lat_u
   grad_x, grad_y = aux.cos_lat_grad_log_sp
   absolute_vorticity = aux.vorticity + equation.coriolis_parameter
-  pgf_explicit = pgf_coefficient - pgf_coefficient_ref
+  pgf_x, pgf_y = (
+      R * virtual_temperature * x - pgf_coefficient_ref * y
+      for x, y in zip(grad_ln_p, (grad_x, grad_y))
+  )
   vector_u = (
       -cos_lat_v * absolute_vorticity
       - vertical_advection(cos_lat_u)
-      + pgf_explicit * grad_x
+      + pgf_x
   ) * sec2_lat
   vector_v = (
       cos_lat_u * absolute_vorticity
       - vertical_advection(cos_lat_v)
-      + pgf_explicit * grad_y
+      + pgf_y
   ) * sec2_lat
   modal_vector = (grid.to_modal(vector_u), grid.to_modal(vector_v))
   kinetic_energy = (cos_lat_u**2 + cos_lat_v**2) * sec2_lat / 2
@@ -204,12 +234,13 @@ def total_energy_tendency(
   physics_specs = equation.physics_specs
   levels = equation.coords.vertical
   if isinstance(levels, hybrid_coordinates.HybridCoordinates):
-    levels = equation.nondim_levels
+    levels = equation.nondim_spatial_levels or equation.nondim_levels
     a, b = levels.a_boundaries, levels.b_boundaries
   else:
     a, b = np.zeros(levels.layers + 1), levels.boundaries
-  da = np.diff(a)[:, np.newaxis, np.newaxis]
-  db = np.diff(b)[:, np.newaxis, np.newaxis]
+  a, b = (hybrid_coordinates.column_coefficients(x) for x in (a, b))
+  da = a[1:] - a[:-1]
+  db = b[1:] - b[:-1]
   u, v = spherical_harmonic.vor_div_to_uv_nodal(
       grid, state.vorticity, state.divergence, clip=False
   )
@@ -325,9 +356,51 @@ LEVELS = dict(
 )
 
 
+def perturbed_spatial_levels(levels, grid, amplitude=0.2):
+  """Returns levels with smoothly varying relative layer thicknesses.
+
+  Thicknesses are softmaxes at a low and a high surface pressure, which keeps
+  them positive at any surface pressure in between.
+
+  Args:
+    levels: horizontally uniform levels to perturb.
+    grid: horizontal grid.
+    amplitude: standard deviation of the log-thickness perturbations.
+  """
+  low, high = 400.0, 1100.0
+  p_top = levels.a_boundaries[0]
+
+  def coefficients_fn(log_thickness_perturbation):
+    def pressure_boundaries(sp):
+      log_thickness = np.log(levels.layer_thickness(sp))[:, None, None]
+      thickness = (sp - p_top) * jax.nn.softmax(
+          log_thickness + log_thickness_perturbation, axis=0
+      )
+      return p_top + jnp.pad(
+          jnp.cumsum(thickness, axis=0), [(1, 0), (0, 0), (0, 0)]
+      )
+
+    p_low, p_high = pressure_boundaries(low), pressure_boundaries(high)
+    b = (p_high - p_low) / (high - low)
+    return p_low - b * low, b
+
+  lon, sin_lat = grid.nodal_mesh
+  cos_lat = np.sqrt(1 - sin_lat**2)
+  height = (np.arange(levels.layers) + 0.5)[:, None, None] / levels.layers
+  perturbation = (
+      np.cos(np.pi * height) * (3 * sin_lat**2 - 1) / 2
+      + np.cos(2 * np.pi * height) * cos_lat**2 * np.cos(2 * lon)
+      + np.sin(np.pi * height) * cos_lat * sin_lat * np.sin(lon)
+  )
+  modal = grid.to_modal(amplitude * perturbation / perturbation.std())
+  return hybrid_coordinates.SpatialHybridLevels.from_modal_parameters(
+      coefficients_fn, modal, grid
+  )
+
+
 class SimmonsBurridgeReferenceTest(parameterized.TestCase):
 
-  def _equation(self, levels, moist=False):
+  def _equation(self, levels, moist=False, spatial=False):
     grid = spherical_harmonic.Grid.with_wavenumbers(21)
     coords = coordinate_systems.CoordinateSystem(grid, levels)
     physics_specs = units.SimUnits.from_si()
@@ -344,6 +417,9 @@ class SimmonsBurridgeReferenceTest(parameterized.TestCase):
         ),
         coords,
         physics_specs,
+        spatial_levels=(
+            perturbed_spatial_levels(levels, grid) if spatial else None
+        ),
         **moisture,
     )
     return equation, state
@@ -355,16 +431,30 @@ class SimmonsBurridgeReferenceTest(parameterized.TestCase):
           levels_fn=LEVELS['ecmwf_like'],
           moist=True,
       ),
+      dict(
+          testcase_name='ecmwf_like_spatial',
+          levels_fn=LEVELS['ecmwf_like'],
+          spatial=True,
+      ),
+      dict(
+          testcase_name='sigma_like_spatial_moist',
+          levels_fn=LEVELS['sigma_like'],
+          moist=True,
+          spatial=True,
+      ),
   )
-  def test_total_tendency_matches_reference(self, levels_fn, moist=False):
+  def test_total_tendency_matches_reference(
+      self, levels_fn, moist=False, spatial=False
+  ):
     """explicit_terms + implicit_terms reproduces the S&B (1981) tendencies.
 
     The state has a mountain in the surface pressure (so the reference-
     pressure linearization residuals are exercised), divergent flow and a
     level-dependent reference temperature; the moist case couples humidity
-    and cloud tracers to the dynamics.
+    and cloud tracers to the dynamics. The spatial cases have horizontally
+    varying coefficients.
     """
-    equation, state = self._equation(levels_fn(), moist=moist)
+    equation, state = self._equation(levels_fn(), moist=moist, spatial=spatial)
     grid = equation.coords.horizontal
     expected = simmons_burridge_reference_tendencies(state, equation)
     actual = grid.clip_wavenumbers(
@@ -473,8 +563,10 @@ class TotalEnergyConservationTest(parameterized.TestCase):
       dict(testcase_name='sigma', levels_fn=None),
       *(dict(testcase_name='hybrid_' + name, levels_fn=fn)
         for name, fn in LEVELS.items()),
+      *(dict(testcase_name='spatial_' + name, levels_fn=fn, spatial=True)
+        for name, fn in LEVELS.items()),
   )
-  def test_tendencies_conserve_total_energy(self, levels_fn):
+  def test_tendencies_conserve_total_energy(self, levels_fn, spatial=False):
     """The total tendencies conserve Σ_k Δp_k (K + cp T) + ps Φs.
 
     Both vertical discretizations (Simmons & Burridge on hybrid levels and
@@ -497,6 +589,11 @@ class TotalEnergyConservationTest(parameterized.TestCase):
     state, features = hybrid_test_state(
         coords, physics_specs, smooth_divergence=True
     )
+    kwargs = {}
+    if spatial:
+      kwargs['spatial_levels'] = perturbed_spatial_levels(
+          coords.vertical, grid
+      )
     equation = equation_cls(
         features[xarray_utils.REF_TEMP_KEY],
         primitive_equations.truncated_modal_orography(
@@ -504,6 +601,7 @@ class TotalEnergyConservationTest(parameterized.TestCase):
         ),
         coords,
         physics_specs,
+        **kwargs,
     )
     tendency = grid.clip_wavenumbers(
         equation.explicit_terms(state) + equation.implicit_terms(state)
@@ -511,6 +609,119 @@ class TotalEnergyConservationTest(parameterized.TestCase):
     energy_tendency, energy = total_energy_tendency(state, tendency, equation)
     one_day = physics_specs.nondimensionalize(1 * scales.units.day)
     self.assertLess(abs(energy_tendency) * one_day / energy, 1e-8)
+
+
+class SpatialHybridLevelsTest(parameterized.TestCase):
+  """Tests of the primitive equations on horizontally varying levels."""
+
+  def setUp(self):
+    super().setUp()
+    self.grid = spherical_harmonic.Grid.with_wavenumbers(21)
+    self.levels = LEVELS['ecmwf_like']()
+    self.coords = coordinate_systems.CoordinateSystem(self.grid, self.levels)
+    self.physics_specs = units.SimUnits.from_si()
+
+  def _equation(self, features, spatial_levels=None, orography=None):
+    if orography is None:
+      orography = primitive_equations.truncated_modal_orography(
+          features[xarray_utils.OROGRAPHY], self.coords
+      )
+    return primitive_equations.PrimitiveEquationsHybrid(
+        features[xarray_utils.REF_TEMP_KEY],
+        orography,
+        self.coords,
+        self.physics_specs,
+        spatial_levels=spatial_levels,
+    )
+
+  def test_uniform_spatial_levels_match_hybrid_coordinates(self):
+    state, features = hybrid_test_state(self.coords, self.physics_specs)
+    expected = self._equation(features).explicit_terms(state)
+    uniform = hybrid_coordinates.SpatialHybridLevels.from_uniform(self.levels)
+    actual = self._equation(features, uniform).explicit_terms(state)
+    for field in FIELDS:
+      with self.subTest(field):
+        self.assertLess(
+            relative_error(getattr(actual, field), getattr(expected, field)),
+            1e-11,
+        )
+
+  def test_resting_isothermal_atmosphere_is_steady(self):
+    """Sloping levels exert no spurious pressure gradient force at rest.
+
+    For an isothermal atmosphere over orography, the discrete geopotential and
+    pressure gradient terms cancel pointwise however the levels slope.
+    """
+    grid, physics_specs = self.grid, self.physics_specs
+    temperature = physics_specs.nondimensionalize(288 * scales.units.degK)
+    lon, sin_lat = grid.nodal_mesh
+    height = physics_specs.nondimensionalize(2000 * scales.units.m)
+    orography = grid.to_modal(
+        height * (1 - sin_lat**2) * (1 + np.cos(2 * lon)) / 2
+    )
+    p0 = physics_specs.nondimensionalize(1000 * scales.units.hPa)
+    log_sp = (
+        grid.to_modal(np.full(grid.nodal_shape, np.log(p0)))
+        - physics_specs.g / (physics_specs.R * temperature) * orography
+    )
+    zeros = np.zeros(self.coords.modal_shape)
+    state = primitive_equations.State(
+        vorticity=zeros,
+        divergence=zeros,
+        temperature_variation=zeros,
+        log_surface_pressure=log_sp[np.newaxis],
+    )
+    equation = self._equation(
+        {
+            xarray_utils.REF_TEMP_KEY: np.full(
+                self.levels.layers, temperature
+            )
+        },
+        perturbed_spatial_levels(self.levels, grid),
+        orography,
+    )
+    tendency = grid.clip_wavenumbers(
+        equation.explicit_terms(state) + equation.implicit_terms(state)
+    )
+    orography_tendency = np.abs(equation.orography_tendency()).max()
+    np.testing.assert_allclose(
+        tendency.divergence / orography_tendency, 0, atol=1e-8
+    )
+    for field in ('temperature_variation', 'log_surface_pressure'):
+      np.testing.assert_allclose(getattr(tendency, field), 0, atol=1e-12)
+
+  def test_gradient_with_respect_to_coefficients(self):
+    """Levels can be traced, and gradients match finite differences."""
+    # With the default scale, p² overflows on TPU, where float64 has the range
+    # of float32, and gradients of pressure ratios are NaN.
+    self.physics_specs = units.SimUnits.from_si(scale=scales.ATMOSPHERIC_SCALE)
+    state, features = hybrid_test_state(self.coords, self.physics_specs)
+    dt = self.physics_specs.nondimensionalize(10 * scales.units.minute)
+
+    @jax.jit
+    def loss(amplitude):
+      equation = self._equation(
+          features,
+          perturbed_spatial_levels(self.levels, self.grid, amplitude),
+      )
+      step = time_integration.imex_rk_sil3(equation, dt)
+      return jnp.sum(
+          self.grid.to_nodal(step(state).temperature_variation) ** 2
+      )
+
+    eps = 1e-4
+    expected = (loss(0.2 + eps) - loss(0.2 - eps)) / (2 * eps)
+    actual = jax.grad(loss)(0.2)
+    self.assertNotEqual(actual, 0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+
+  def test_layer_mismatch(self):
+    _, features = hybrid_test_state(self.coords, self.physics_specs)
+    wrong = hybrid_coordinates.SpatialHybridLevels.from_uniform(
+        hybrid_coordinates.HybridCoordinates.analytic_levels(8)
+    )
+    with self.assertRaisesRegex(ValueError, 'same number of layers'):
+      self._equation(features, wrong)
 
 
 if __name__ == '__main__':

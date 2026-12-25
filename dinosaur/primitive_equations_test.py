@@ -2318,18 +2318,66 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
           8e-3,
       )
 
-  def test_baroclinic_wave_consistent_with_eulerian_hybrid(self):
+  def _spatial_levels(self, hybrid_levels, grid):
+    """Returns levels that deviate from `hybrid_levels` by up to 50 hPa."""
+    a = hybrid_levels.a_boundaries[:, np.newaxis, np.newaxis]
+    b = hybrid_levels.b_boundaries[:, np.newaxis, np.newaxis]
+    lon, sin_lat = grid.nodal_mesh
+    pattern = (1 - sin_lat**2) * np.cos(2 * lon)
+    # vanishes at the top and the surface
+    profile = np.sin(np.pi * (a / 1000 + b)) ** 2
+    return hybrid_coordinates.SpatialHybridLevels.from_modal_parameters(
+        lambda q: (a + 50 * profile * q, b * jnp.ones_like(q)),
+        grid.to_modal(pattern),
+        grid,
+    )
+
+  def test_explicit_terms_split_reconstruction_spatial_levels(self):
+    """The advective / non-advective split holds on varying levels."""
+    hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
+        8, sigma_exponent=1.5, stretch_exponent=0.5
+    )
+    equation, state, ref_temps, orography = self._hybrid_setup(hybrid_levels)
+    eulerian = primitive_equations.PrimitiveEquationsHybrid(
+        ref_temps,
+        orography,
+        equation.coords,
+        equation.physics_specs,
+        spatial_levels=self._spatial_levels(
+            hybrid_levels, equation.coords.horizontal
+        ),
+    )
+    full = eulerian.explicit_terms(state)
+    advective = eulerian.explicit_advective_terms(state)
+    nonadvective = eulerian.explicit_nonadvective_terms(state)
+    reconstructed = jax.tree.map(lambda x, y: x + y, advective, nonadvective)
+    assert_states_close(full, reconstructed, rtol=1e-4, atol=1e-6)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='uniform', spatial=False),
+      dict(testcase_name='spatial', spatial=True),
+  )
+  def test_baroclinic_wave_consistent_with_eulerian_hybrid(self, spatial):
     """On genuinely hybrid levels, SL tracks the Eulerian hybrid core."""
     hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
         8, sigma_exponent=1.5, stretch_exponent=0.5
     )
+    spatial_levels = None
+    if spatial:
+      spatial_levels = self._spatial_levels(
+          hybrid_levels, spherical_harmonic.Grid.T21()
+      )
     sl_equation, state, ref_temps, orography = self._hybrid_setup(
-        hybrid_levels
+        hybrid_levels, spatial_levels=spatial_levels
     )
     physics_specs = sl_equation.physics_specs
     grid = sl_equation.coords.horizontal
     eulerian = primitive_equations.PrimitiveEquationsHybrid(
-        ref_temps, orography, sl_equation.coords, physics_specs
+        ref_temps,
+        orography,
+        sl_equation.coords,
+        physics_specs,
+        spatial_levels=spatial_levels,
     )
     sl_final = time_integration.repeated(
         jax.jit(

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Integration tests for primitive_equations."""
+import dataclasses
 import functools
 from unittest import mock
 
@@ -256,6 +257,80 @@ class IntegrationTest(absltest.TestCase):
       assert_states_close(
           non_distributed_nodal, distributed_nodal, rtol=1e-6, range_tol=1e-6
       )
+
+  def test_spatial_hybrid_levels_distributed_consistency(self):
+    # double precision separates sharding errors from accumulated roundoff
+    self.addCleanup(
+        jax.config.update, 'jax_enable_x64', jax.config.jax_enable_x64
+    )
+    jax.config.update('jax_enable_x64', True)
+    physics_specs = units.SimUnits.from_si()
+    levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
+        8, sigma_exponent=1.5, stretch_exponent=0.5
+    )
+
+    def make_hybrid_coords(mesh):
+      coords = make_coords(
+          max_wavenumber=31,
+          num_layers=8,
+          spmd_mesh=mesh,
+          spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+      )
+      return dataclasses.replace(coords, vertical=levels)
+
+    coords = make_hybrid_coords(None)
+    grid = coords.horizontal
+    init_state = make_initial_state(coords, physics_specs)
+    _, aux_features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    orography = primitive_equations.truncated_modal_orography(
+        aux_features[xarray_utils.OROGRAPHY], coords
+    )
+    lon, sin_lat = grid.nodal_mesh
+    # `modal_shape` with a singleton level, as required by `pad_state`
+    pattern = grid.to_modal((1 - sin_lat**2) * np.cos(2 * lon))[np.newaxis]
+    a = levels.a_boundaries[:, np.newaxis, np.newaxis]
+    b = levels.b_boundaries[:, np.newaxis, np.newaxis]
+    profile = 50 * np.sin(np.pi * (a / 1000 + b)) ** 2
+    dt = float(physics_specs.nondimensionalize(10 * scales.units.minute))
+
+    def run(coords, state, orography, pattern):
+      @jax.jit
+      def sim_fn(state, orography, pattern):
+        spatial_levels = (
+            hybrid_coordinates.SpatialHybridLevels.from_modal_parameters(
+                lambda q: (a + profile * q, b * jnp.ones_like(q)),
+                pattern,
+                coords.horizontal,
+            )
+        )
+        equation = primitive_equations.PrimitiveEquationsHybrid(
+            aux_features[xarray_utils.REF_TEMP_KEY],
+            orography[0],
+            coords,
+            physics_specs,
+            humidity_key='specific_humidity',
+            spatial_levels=spatial_levels,
+        )
+        step = time_integration.imex_rk_sil3(equation, dt)
+        return time_integration.repeated(step, 6)(state)
+
+      return sim_fn(state, orography, pattern)
+
+    inputs = (init_state, orography[np.newaxis], pattern)
+    expected = grid.to_nodal(run(coords, *inputs))
+    for name, shape in [('vertical', (2, 1, 1)), ('horizontal', (1, 2, 2))]:
+      with self.subTest(f'{name} sharding'):
+        devices = np.array(jax.devices()[: np.prod(shape)]).reshape(shape)
+        mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
+        distributed_coords = make_hybrid_coords(mesh)
+        state = run(
+            distributed_coords,
+            *(pad_state(x, distributed_coords) for x in inputs),
+        )
+        actual = grid.to_nodal(trim_state(state, distributed_coords))
+        assert_states_close(expected, actual, range_tol=1e-10, rtol=0)
 
   def test_real_vs_fast_spherical_harmonics(self):
     physics_specs = units.SimUnits.from_si()

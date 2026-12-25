@@ -185,8 +185,13 @@ class HeldSuarezForcingHybrid(time_integration.ExplicitODE):
       dTy: Quantity = 60 * scales.units.degK,  # pyrefly: ignore[unsupported-operation]
       dThz: Quantity = 10 * scales.units.degK,  # pyrefly: ignore[unsupported-operation]
       hpa_quantity: Quantity = scales.units.hPa,
+      spatial_levels: hybrid_coordinates.SpatialHybridLevels | None = None,
   ):
-    """Initializes HybridHeldSuarezForcingHybrid."""
+    """Initializes HybridHeldSuarezForcingHybrid.
+
+    `spatial_levels` are optional horizontally varying levels on which the state
+    is defined; see `primitive_equations.PrimitiveEquationsHybrid`.
+    """
     self.coords = coords
     self.physics_specs = physics_specs
     self.reference_temperature = reference_temperature
@@ -211,6 +216,13 @@ class HeldSuarezForcingHybrid(time_integration.ExplicitODE):
         nondim_a_boundaries, levels.b_boundaries  # pyrefly: ignore[bad-argument-type]
     )
     self.nondim_coords = dataclasses.replace(coords, vertical=nondim_levels)
+    self.nondim_spatial_levels = (
+        None
+        if spatial_levels is None
+        else spatial_levels.scale_pressure(
+            physics_specs.nondimensionalize(1.0 * hpa_quantity)
+        )
+    )
 
   def equilibrium_temperature(self, pressure: jnp.ndarray) -> jnp.ndarray:
     """Computes the equilibrium temperature profile."""
@@ -227,7 +239,9 @@ class HeldSuarezForcingHybrid(time_integration.ExplicitODE):
   ) -> primitive_equations.State:
     """Computes explicit tendencies due to Held-Suarez forcing."""
     aux_state = primitive_equations.compute_diagnostic_state_hybrid(
-        state=state, coords=self.nondim_coords
+        state=state,
+        coords=self.nondim_coords,
+        spatial_levels=self.nondim_spatial_levels,
     )
 
     nodal_log_surface_pressure = self.coords.horizontal.to_nodal(
@@ -236,9 +250,12 @@ class HeldSuarezForcingHybrid(time_integration.ExplicitODE):
     nodal_surface_pressure = jnp.exp(nodal_log_surface_pressure)
 
     # Pressure at layer centers, with shape (levels, latitude, longitude)
-    pressure = self.nondim_coords.vertical.pressure_centers(  # pyrefly: ignore[missing-attribute]
-        nodal_surface_pressure
+    levels = (
+        self.nondim_coords.vertical
+        if self.nondim_spatial_levels is None
+        else self.nondim_spatial_levels
     )
+    pressure = levels.pressure_centers(nodal_surface_pressure)  # pyrefly: ignore[missing-attribute]
 
     # Here we use effective sigma, to match implementation of Held-Suarez for
     # Sigma cordinates. This effectively results in varying sigma values.
