@@ -3288,35 +3288,51 @@ def _get_pgf_lps_coefficient(
   return (R * temperature / dp) * vertical_weight_psg * surface_pressure
 
 
-def _get_pgf_lps_coefficient_numpy(
+def _get_implicit_lps_coefficient(
     temperature: np.ndarray,
     surface_pressure: float,
     coords: hybrid_coordinates.HybridCoordinates,
     R: float,
 ) -> np.ndarray:
-  """NumPy version of PGF coefficient for the implicit matrix."""
-  # Discretized term from Simmons & Burridge (1981) to ensure conservation.
-  # The term corresponds to `C.'II_k` in `C_k · ∇ln(p_s)`. Defining:
-  # vertical_weight_psg = [ ln(p_{k+1/2}/p_{k-1/2}) * B_{k-1/2} + α_k * ΔB_k ]
-  # C_k = (R T_v / Δp_k) * vertical_weight_psg * p_s
-  alpha_k, log_p_interface_ratio = _get_vertical_discretization_coeffs_numpy(
+  """Coefficient of ln(p_s) in the implicit divergence tendency.
+
+  Besides the coefficient of ∇ln(p_s) in the pressure-gradient force (see
+  `_get_pgf_lps_coefficient`), this includes the derivative of the geopotential
+  of `temperature` with respect to ln(p_s), because the pressure of the levels
+  depends on p_s. In an isothermal atmosphere, the two add up to
+  `R * temperature` on all levels. On sigma levels, the geopotential does not
+  depend on p_s.
+
+  Args:
+    temperature: reference temperature of each layer.
+    surface_pressure: reference surface pressure.
+    coords: vertical coordinates.
+    R: ideal gas constant.
+
+  Returns:
+    An array of shape `(layers,)`.
+  """
+  alpha, log_p_ratio = _get_vertical_discretization_coeffs_numpy(
       coords, surface_pressure
   )
-  b_boundaries = coords.b_boundaries
-  # b_minus is B_{k-1/2} (top of layer k)
-  b_minus = b_boundaries[:-1]
-  db = np.diff(b_boundaries, axis=0)
-
-  # Pressure thickness at full levels
-  # dp_k = p_{k+1/2} - p_{k-1/2} = (A_{k+1/2} - A_{k-1/2}) + (B_{k+1/2} - B_{k-1/2}) * p_s
-  # Since p_s is scalar here (reference pressure), this is just the layer thickness
-  # computed by the coordinates object for that pressure.
-  p_half = coords.a_boundaries + coords.b_boundaries * surface_pressure
-  dp = np.diff(p_half, axis=0)
-  dp = np.maximum(dp, 1e-6 * surface_pressure)
-
-  vertical_weight_psg = log_p_interface_ratio * b_minus + alpha_k * db
-  return (R * temperature / dp) * vertical_weight_psg * surface_pressure
+  b = coords.b_boundaries
+  p_half = coords.a_boundaries + b * surface_pressure
+  dp = np.diff(p_half)
+  db = np.diff(b)
+  pgf = temperature / dp * (log_p_ratio * b[:-1] + alpha * db)
+  # Derivatives with respect to p_s of ln(p_{k+1/2} / p_{k-1/2}) and α_k. A
+  # model top at p = 0 is clipped to a multiple of p_s.
+  dlog_p = b / np.maximum(p_half, 1e-6 * surface_pressure)
+  dlog_p[p_half <= 1e-6 * surface_pressure] = 1 / surface_pressure
+  dlog_p_ratio = np.diff(dlog_p)
+  p_minus = p_half[:-1]
+  dalpha = -(
+      (b[:-1] - p_minus * db / dp) / dp * log_p_ratio
+      + p_minus / dp * dlog_p_ratio
+  )
+  below = temperature * dlog_p_ratio
+  geopotential = np.cumsum(below[::-1])[::-1] - below + dalpha * temperature
+  return R * surface_pressure * (pgf + geopotential)
 
 
 def _get_implicit_term_matrix_hybrid(
@@ -3331,7 +3347,7 @@ def _get_implicit_term_matrix_hybrid(
   h = get_temperature_implicit_weights_hybrid(
       coords.vertical, reference_temperature, kappa, p_s_ref=p_s_ref
   )
-  pgf_lps_coeff = _get_pgf_lps_coefficient_numpy(
+  pgf_lps_coeff = _get_implicit_lps_coefficient(
       reference_temperature, p_s_ref, coords.vertical, ideal_gas_constant
   )
   levels = coords.vertical
@@ -3551,7 +3567,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
           self.physics_specs.R,
           vertical_coeffs=vertical_coeffs,
       )
-      pgf_coeff_ref_linear = _get_pgf_lps_coefficient_numpy(
+      pgf_coeff_ref_linear = _get_implicit_lps_coefficient(
           self.reference_temperature,
           self.p_s_ref,
           self.nondim_levels,
@@ -4139,7 +4155,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         method=method,
         sharding=self.coords.dycore_sharding,
     )
-    pgf_lps_coeff = _get_pgf_lps_coefficient_numpy(
+    pgf_lps_coeff = _get_implicit_lps_coefficient(
         self.reference_temperature,
         self.p_s_ref,
         self.nondim_levels,
