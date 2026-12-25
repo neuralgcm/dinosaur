@@ -224,7 +224,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
           num_calls=2,
           compact=True,
       ),
-      dict(testcase_name='slabs_of_levels', levels=20, shift=1, num_calls=2),
+      # The slabs share the kernel, which JAX traces only once.
+      dict(testcase_name='slabs_of_levels', levels=20, shift=1),
   )
   def test_values_and_gradients(
       self,
@@ -262,9 +263,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     call_kernel = semi_lagrangian_pallas._call_kernel
     calls = []  # For each call, whether it is the adjoint and the ring compact.
 
-    def record(inputs, layout, interpret, out_ct=None):
+    def record(inputs, layout, interpret, out_ct=None, tangents=None):
       calls.append((out_ct is not None, layout.compact))
-      return call_kernel(inputs, layout, interpret, out_ct)
+      return call_kernel(inputs, layout, interpret, out_ct, tangents)
 
     jax.clear_caches()
     module = semi_lagrangian_pallas
@@ -282,6 +283,104 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     if not trilinear:
       self.assertEqual(calls.count((True, compact)), num_calls)
       self.assertEqual({c for _, c in calls}, {compact})
+
+  def test_batched_gradients(self):
+    grid = _grid(32, 16)
+    setups = [_setup(grid, 8, 1, cells=1.0, seed=seed) for seed in range(4)]
+    nodes = setups[0][-1]
+    inputs = [(fields, *queries) for fields, queries, _ in setups]
+    stacked = jax.tree.map(lambda *xs: jnp.stack(xs), *inputs)
+    stacked = jax.tree.map(lambda x: x.reshape((2, 2) + x.shape[1:]), stacked)
+
+    def interpolate(fields, *queries):
+      return semi_lagrangian.interpolate_3d(
+          fields,
+          grid,
+          *queries,
+          nodes,
+          order='linear',
+          limiter='quasi_monotone',
+          method='pallas',
+          max_lat_shift=1,
+          max_vertical_shift=1,
+      )
+
+    def loss(inputs, function):
+      return jnp.square(function(*inputs)).sum()
+
+    @jax.jit
+    def batched_gradient(inputs):
+      # One batch axis outside of the gradient, and one inside.
+      return jax.vmap(jax.grad(loss), (0, None))(inputs, jax.vmap(interpolate))
+
+    actual = jax.tree.map(
+        lambda x: x.reshape((4,) + x.shape[2:]), batched_gradient(stacked)
+    )
+    gradient = jax.jit(functools.partial(jax.grad(loss), function=interpolate))
+    expected = jax.tree.map(
+        lambda *xs: jnp.stack(xs), *[gradient(x) for x in inputs]
+    )
+    jax.tree.map(
+        functools.partial(np.testing.assert_allclose, rtol=1e-6),
+        actual,
+        expected,
+    )
+
+  @parameterized.parameters(
+      dict(mode='forward'),
+      dict(mode='reverse'),
+      dict(mode='forward', limiter=None, tpu_only=True),
+      dict(mode='reverse', limiter=None, tpu_only=True),
+  )
+  def test_second_derivatives(
+      self, mode, limiter='quasi_monotone', tpu_only=False
+  ):
+    if tpu_only and jax.default_backend() != 'tpu':
+      self.skipTest('compiles slowly for the interpreter')
+    grid = _grid(32, 16)
+    fields, queries, nodes = _setup(grid, 8, 1, cells=1.0)
+    rng = np.random.default_rng(2)
+    normal = lambda x: jnp.asarray(rng.standard_normal(x.shape), jnp.float32)
+    inputs = (fields, *queries)
+    # Tangents of comparable effect.
+    first, second = [
+        tuple(s * normal(x) for s, x in zip((30, 0.1, 0.05, 0.05), inputs))
+        for _ in range(2)
+    ]
+    weights = normal(fields)
+
+    def interpolate(fields, grid, queries, method):
+      return semi_lagrangian.interpolate_3d(
+          fields,
+          grid,
+          *queries,
+          nodes,
+          order='cubic',
+          limiter=limiter,
+          method=method,
+          max_lat_shift=1,
+          max_vertical_shift=1,
+      )
+
+    def second_derivative(function):
+      if mode == 'forward':
+        derivative = lambda *xs: jax.jvp(function, xs, first)[1]
+      else:
+        loss = lambda *xs: (weights * jnp.sin(function(*xs) / 300)).sum()
+        derivative = jax.grad(loss, argnums=range(4))
+      return jax.jvp(derivative, inputs, second)[1]
+
+    def reference(fields, *queries):
+      gather = functools.partial(interpolate, method='gather')
+      return _reference.__wrapped__(gather, fields, grid, queries, 1)
+
+    def pallas(fields, *queries):
+      return interpolate(fields, grid, queries, 'pallas')
+
+    actual = jax.jit(lambda: second_derivative(pallas))()
+    expected = jax.jit(lambda: second_derivative(reference))()
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+      np.testing.assert_allclose(a, b, atol=1e-3 * np.std(b))
 
   @parameterized.parameters(dict(), dict(tpu_only=True, n_lon=128, levels=11))
   def test_midpoint_winds(self, n_lon=32, levels=8, tpu_only=False):
@@ -320,7 +419,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
   def _check_values_and_gradients(
       self, reference, function, inputs, tolerances=(30 * _TOLERANCE,) * 2
   ):
-    """Compares values, and `<J v, w>` by `reference` to `<v, J^T w>`."""
+    """Compares values and `J v`, and `<J v, w>` to `<v, J^T w>`."""
     rng = np.random.default_rng(2)
     normal = lambda x: jnp.asarray(rng.standard_normal(x.shape), x.dtype)
     shapes = jax.eval_shape(reference, inputs)
@@ -337,6 +436,10 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     def values_and_derivative(inputs, v):
       return jax.jvp(reference, (inputs,), (v,))
 
+    @jax.jit
+    def derivative(inputs, v):
+      return jax.jvp(function, (inputs,), (v,))[1]
+
     def dot(xs, ys):
       products = jax.tree.map(lambda x, y: np.vdot(x, y), xs, ys)
       return sum(jax.tree.leaves(products))
@@ -351,6 +454,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         np.testing.assert_allclose(
             dot(jv, w), dot(v[n], gradient[n]), atol=2e-5 * scale
         )
+        actual_jv = derivative(inputs, tuple(v))
+        error = jax.tree.map(jnp.subtract, actual_jv, jv)
+        self.assertLess(dot(error, error), 1e-8 * dot(jv, jv))
     for a, b, tolerance in zip(
         *map(jax.tree.leaves, (actual, expected)), tolerances
     ):

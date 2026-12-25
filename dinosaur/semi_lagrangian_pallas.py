@@ -52,13 +52,17 @@ Zonal displacements are clamped to `_max_lon_shift` (kept) nodes, which the
 other methods don't do; this is at least the distance to which they clamp
 meridional displacements.
 
-Derivatives. The kernel has a hand-written adjoint. Because sources and queries
-line up by whole registers, it needs no scatter: every register of cotangents is
-multiplied by weights and added to registers of a second ring, from which each
-source row is written when it leaves the window. The rest (thinning, halos,
-clamping) is differentiated by JAX. The vertical nodes and the bound reference
-of the limiter are taken as constant. Forward-mode differentiation is not
-supported.
+Derivatives. There are three kernels: one interpolates, one gives the tangent of
+the outputs for tangents of fields and queries, and the last is the adjoint of
+the second. Because sources and queries line up by whole registers, the adjoint
+needs no scatter: every register of cotangents is multiplied by weights and
+added to registers of a second ring, from which each source row is written when
+it leaves the window. Higher derivatives are sums of calls of the same kernels
+with derivatives of the weights. The rest (thinning, halos, clamping) is
+differentiated by JAX. The vertical nodes and the bound reference of the limiter
+are taken as constant.
+
+Batching. `jax.vmap` adds an axis to the grid of kernel calls.
 
 Scratch memory. The kernel is planned from an estimate of the memory it needs.
 Channels that don't fit are interpolated in turn, and so are slabs of levels of
@@ -82,6 +86,10 @@ import jax
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.extend import core
+from jax.interpreters import ad
+from jax.interpreters import batching
+from jax.interpreters import mlir
 import jax.numpy as jnp
 import numpy as np
 
@@ -127,14 +135,14 @@ class _Source:
   Attributes:
     values: [channel, level, longitude, latitude] fields.
     nodes: [level] vertical nodes.
-    order: vertical interpolation order.
+    order: vertical interpolation order, or 'none' to stay on the level.
     limited_start: first channel the quasi-monotone limiter applies to.
     reference: [level] bound reference of the limiter, or None.
   """
 
   values: jax.Array
   nodes: jax.Array
-  order: Literal['linear', 'cubic']
+  order: Literal['none', 'linear', 'cubic']
   limited_start: int
   reference: jax.Array | None = None
 
@@ -177,12 +185,12 @@ class _Queries(NamedTuple):
 
 
 def _stencil_size(order: str) -> int:
-  return 2 if order == 'linear' else 4
+  return {'none': 1, 'linear': 2, 'cubic': 4}[order]
 
 
 def _below(order: str) -> int:
   """Number of stencil nodes below the bracketing cell."""
-  return 0 if order == 'linear' else 1
+  return 1 if order == 'cubic' else 0
 
 
 def _round_up(x: int, multiple: int) -> int:
@@ -255,6 +263,8 @@ def _level_table(
   The columns are the clamp bounds, those of `_latitude_table`, and the arrival
   level.
   """
+  if source.order == 'none':
+    return levels[:, jnp.newaxis].astype(dtype)
   nodes = source.nodes.astype(dtype)
   bounds = lagrange_interpolation.level_clamp_bounds(
       source.nodes, nodes.shape[0], shift, dtype
@@ -273,6 +283,8 @@ def _level_table(
 
 
 def _num_level_columns(source: _Source, shift: int) -> int:
+  if source.order == 'none':
+    return 1
   num_cells = min(2 * shift + 1, source.nodes.shape[0] - 1)
   width = _num_constants(source.order, vertical=True)
   return 2 + num_cells - 1 + num_cells * width + 1
@@ -303,6 +315,47 @@ def _lookup_cells(
     cell = constants[n * num_constants : (n + 1) * num_constants]
     values = [jnp.where(above, c, v) for c, v in zip(cell, values)]
   return values
+
+
+#  Stencils: functions from the position along an axis to the weights, the first
+#  node relative to the arrival point, and the number of nodes below the cell.
+
+
+def _longitude_stencil(lon: jax.Array, order: str, lon_shift: int):
+  """Stencil of displacements, clamped to cells [-lon_shift, lon_shift - 1]."""
+  limit = float(lon_shift)
+  lon = jnp.where(jnp.abs(lon) > limit, jnp.sign(lon) * limit, lon)
+  cell = jnp.minimum(jnp.floor(lon), limit - 1)
+  weights = lagrange_interpolation.uniform_lagrange_weights(lon - cell, order)
+  return weights, (cell - _below(order), _below(order))
+
+
+def _latitude_stencil(lat: jax.Array, columns: Sequence[jax.Array], order: str):
+  """Stencil of latitudes, from the columns of the `_latitude_table`."""
+  constants = _lookup_cells(lat, columns, _num_constants(order))
+  cell, weights, _ = lagrange_interpolation.latitude_stencil_from_constants(
+      lat, constants, order, False
+  )
+  return weights, (cell - _below(order), _below(order))
+
+
+def _vertical_stencil(
+    sigma: jax.Array, columns: Sequence[jax.Array], order: str, num_nodes: int
+):
+  """Stencil of vertical positions, from the columns of the `_level_table`."""
+  if order == 'none':
+    return (jnp.ones_like(sigma),), (jnp.zeros_like(sigma),) * 2
+  lower, upper, *columns, level = columns
+  sigma = jnp.minimum(jnp.maximum(sigma, lower), upper)
+  stencil = lagrange_interpolation.vertical_stencil_from_constants(
+      sigma,
+      _lookup_cells(sigma, columns, _num_constants(order, vertical=True)),
+      num_nodes,
+      order,
+      False,
+  )
+  start = stencil.indices[0] - level.astype(jnp.int32)
+  return stencil.weights, (start, stencil.bracket_offset)
 
 
 #  =============================================================================
@@ -420,6 +473,9 @@ class _KernelLayout:
     compact: whether the ring has the source rows as they are, to be rotated
       when they are used, or extended by columns that are rotated copies. The
       latter is faster, but takes far more memory.
+    derivative: order of the derivative of the weights along each axis:
+      longitude, latitude and vertical.
+    output_mask: whether to output where the limiter is active, not values.
   """
 
   lift: _Lift
@@ -430,6 +486,8 @@ class _KernelLayout:
   lon_shift: int
   segments: tuple[_Segment, ...]
   compact: bool = False
+  derivative: tuple[int, int, int] = (0, 0, 0)
+  output_mask: bool = False
 
   @property
   def segment_steps(self) -> tuple[int, ...]:
@@ -485,6 +543,10 @@ class _KernelLayout:
     return tuple(
         sorted({min(max(n, low), high) for n in _COLUMN_COUNTS} | {high})
     )
+
+  @property
+  def limited(self) -> bool:
+    return any(s.limited_start < s.channels for s in self.sources)
 
   def ring_registers(self, channels: int) -> int:
     return self.ring_rows * channels * self.ring_levels * self.num_columns
@@ -543,7 +605,7 @@ def _rotate_lanes(y: jax.Array, shift: jax.Array, lanes: int) -> jax.Array:
 
 
 def _make_kernels(layout: _KernelLayout):
-  """Returns the bodies of the kernel and of its adjoint.
+  """Returns the bodies of the kernel, of its derivative and of its adjoint.
 
   The grid is one axis of steps, each of which puts one source row into the
   ring. The source rows of a segment are those of the windows of its arrival
@@ -553,6 +615,9 @@ def _make_kernels(layout: _KernelLayout):
   The adjoint kernel does the same steps. It has a second ring, for the
   cotangents of the source rows, to which every arrival row adds its part. A row
   is complete, and written, when it leaves the window.
+
+  The kernel of the derivative has a second ring for the tangents of the source
+  rows.
   """
   lift, order = layout.lift, layout.order
   num_m, num_p = lift.m, lift.p
@@ -596,13 +661,26 @@ def _make_kernels(layout: _KernelLayout):
 
     lax.fori_loop(0, count, body, 0)
 
-  def closest(value, count, other, other_count, choose):
-    """Combined extremum, and the number of points where it is attained."""
-    result = choose(value, other)
-    count = jnp.where(value == result, count, 0.0) + jnp.where(
-        other == result, other_count, 0.0
-    )
-    return result, count
+  def update_bounds(old, new, inside):
+    """Includes the bounds `new` where `inside`.
+
+    Bounds are `(lower, upper)`, then optionally the numbers of points that
+    attain each, and the sums of the tangents of these points.
+    """
+
+    def combine(old, new, choose):
+      result = choose(old[0], new[0])
+      pick = lambda x, y: jnp.where(x[0] == result, y, 0.0)
+      rest = [pick(old, x) + pick(new, y) for x, y in zip(old[1:], new[1:])]
+      return [result, *rest]
+
+    lower = combine(old[0::2], new[0::2], jnp.minimum)
+    upper = combine(old[1::2], new[1::2], jnp.maximum)
+    combined = [x for pair in zip(lower, upper) for x in pair]
+    return tuple(jnp.where(inside, x, y) for x, y in zip(combined, old))
+
+  def is_clipped(value, lower, upper):
+    return value < lower, value > upper
 
   def interpolate(g, refs, v, position, num_lon, channels, count_ties=False):
     """Interpolates a register of queries in some channels of a source.
@@ -623,19 +701,6 @@ def _make_kernels(layout: _KernelLayout):
     initial = tuple(
         (zero,) + bounds if limited[c] else (zero,) for c in channels
     ) + ((zero, zero),)
-
-    def update_bounds(old, new, inside):
-      """Includes the bounds `new` where `inside`."""
-      if not count_ties:
-        return (
-            jnp.where(inside, jnp.minimum(old[0], new[0]), old[0]),
-            jnp.where(inside, jnp.maximum(old[1], new[1]), old[1]),
-        )
-      lo, num_lo = closest(old[0], old[2], new[0], new[2], jnp.minimum)
-      hi, num_hi = closest(old[1], old[3], new[1], new[3], jnp.maximum)
-      return tuple(
-          jnp.where(inside, x, y) for x, y in zip((lo, hi, num_lo, num_hi), old)
-      )
 
     def level_body(iz, acc):
       slot, there, back = source_level(source, position, iz)
@@ -693,12 +758,119 @@ def _make_kernels(layout: _KernelLayout):
         *acc, (shift, _) = interpolate(g, refs, v, position, num_lon, channels)
         for c in channels:
           value, *bounds = acc[c]
-          if bounds:
+          if layout.output_mask:
+            value = jnp.zeros(_REGISTER, jnp.float32)
+            if bounds:
+              below, above = is_clipped(acc[c][0] + shift, *bounds)
+              value = jnp.where(below | above, 1.0, 0.0)
+          elif bounds:
             value = jnp.minimum(
                 jnp.maximum(value + shift, bounds[0]), bounds[1]
             )
             value = value - shift
           _store(out, (offsets[g] + c) * lift.registers + v, value)
+
+      return run
+
+    switch_columns(position.case, nest)
+
+  def push_forward_source(g, refs, tangent_refs, out, v, position):
+    """Interpolates the tangents of a register of queries and their sources."""
+    ring, reference, scratch = refs
+    ring_tangent, query_tangents = tangent_refs
+    source = sources[g]
+    channels = range(source.channels)
+    lon_w, lat_w, level_w, lon_c, lat_c, level_c, lon_d, lat_d, level_d = (
+        scratch
+    )
+    any_limited = source.limited_start < source.channels
+    zero = jnp.zeros(_REGISTER, jnp.float32)
+    inf = jnp.full(_REGISTER, jnp.inf, jnp.float32)
+    no_bounds = (inf, -inf, zero, zero, zero, zero)
+
+    def initial(size):
+      return tuple(
+          ((zero,) * size, no_bounds if c >= source.limited_start else ())
+          for c in channels
+      )
+
+    def nest(num_lon):
+      def run():
+        d_lon, d_lat, d_sigma = [_load(x, v) for x in query_tangents]
+
+        def level_body(iz, acc):
+          slot, there, back = source_level(source, position, iz)
+          w_lon = [there(_load(lon_w, n)) for n in range(num_lon)]
+          dw_lon = [there(_load(lon_d, n)) for n in range(num_lon)]
+          if any_limited:
+            c_lon = [there(_load(lon_c, n)) > 0 for n in range(num_lon)]
+
+          def row_body(ir, inner):
+            w = there(_load(lat_w, ir))
+            dw = there(_load(lat_d, ir))
+            if any_limited:
+              c_row = there(_load(lat_c, ir)) > 0
+            result = []
+            for c in channels:
+              base = source_register(g, position, ir, c, slot)
+              ys, dys = [
+                  [load_column(r, base, n, position) for n in range(num_lon)]
+                  for r in (ring, ring_tangent)
+              ]
+              along = _sum([a * y for a, y in zip(w_lon, ys)])
+              across = _sum([a * y for a, y in zip(dw_lon, ys)])
+              tangent = _sum([a * y for a, y in zip(w_lon, dys)])
+              terms = (w * along, w * across, dw * along, w * tangent)
+              sums, bounds = inner[c]
+              if bounds:
+                for inside, y, dy in zip(c_lon, ys, dys):
+                  new = (y, y, 1.0, 1.0, dy, dy)
+                  bounds = update_bounds(bounds, new, inside & c_row)
+              sums = tuple(a + b for a, b in zip(sums, terms))
+              result.append((sums, bounds))
+            return tuple(result)
+
+          inner = lax.fori_loop(0, position.num_lat, row_body, initial(4))
+          *acc, (shift, d_shift) = acc
+          w, dw = _load(level_w, iz), _load(level_d, iz)
+          level_shift = zero
+          if source.has_reference:
+            level_shift = back(_load(reference, slot))
+          result = []
+          for c in channels:
+            sums, new_bounds = jax.tree.map(back, inner[c])
+            value, by_lon, by_lat, tangent = sums
+            (total, total_tangent), bounds = acc[c]
+            tangent = tangent + by_lon * d_lon + by_lat * d_lat
+            total_tangent = total_tangent + w * tangent + dw * value * d_sigma
+            if bounds:
+              total = total + w * value
+              lower, upper, *rest = new_bounds
+              new_bounds = (lower + level_shift, upper + level_shift, *rest)
+              bounds = update_bounds(
+                  bounds, new_bounds, _load(level_c, iz) > 0
+              )
+            result.append(((total, total_tangent), bounds))
+          shifts = (shift + w * level_shift, d_shift + dw * level_shift)
+          return tuple(result) + (shifts,)
+
+        *acc, (shift, d_shift) = lax.fori_loop(
+            0, position.num_level, level_body, initial(2) + ((zero, zero),)
+        )
+        for c in channels:
+          (value, tangent), bounds = acc[c]
+          if bounds:
+            lo, hi, num_lo, num_hi, d_lo, d_hi = bounds
+            below, above = is_clipped(value + shift, lo, hi)
+            bound = jnp.where(
+                below,
+                d_lo / jnp.maximum(num_lo, 1.0),
+                d_hi / jnp.maximum(num_hi, 1.0),
+            )
+            tangent = jnp.where(
+                below | above, bound - d_shift * d_sigma, tangent
+            )
+          _store(out, (offsets[g] + c) * lift.registers + v, tangent)
 
       return run
 
@@ -729,8 +901,7 @@ def _make_kernels(layout: _KernelLayout):
           )
           for i, c in enumerate(limited):
             value, lo, hi, num_lo, num_hi = acc[i]
-            below = value + shift < lo
-            above = value + shift > hi
+            below, above = is_clipped(value + shift, lo, hi)
             bounds[c] = [
                 (lo, jnp.where(below, cts[c] / jnp.maximum(num_lo, 1.0), 0.0)),
                 (hi, jnp.where(above, cts[c] / jnp.maximum(num_hi, 1.0), 0.0)),
@@ -901,9 +1072,19 @@ def _make_kernels(layout: _KernelLayout):
     """Computes the stencils of the queries of register `v`."""
     queries, lat_table, vertical, _, *stencil_refs = refs
     lon, lat, sigma = [_load(x, v) for x in queries]
-    below = _below(order)
+
+    def differentiate(function):
+      def derivative(x):
+        _, weights, aux = jax.jvp(
+            function, (x,), (jnp.ones_like(x),), has_aux=True
+        )
+        return weights, aux
+
+      return derivative
 
     def store(index, function, x):
+      for _ in range(layout.derivative[min(index % num_axes, 2)]):
+        function = differentiate(function)
       if with_derivatives:
         weights, derivatives, (start, cell) = jax.jvp(
             function, (x,), (jnp.ones_like(x),), has_aux=True
@@ -913,47 +1094,25 @@ def _make_kernels(layout: _KernelLayout):
         derivatives = ()
       store_stencil(stencil_refs, index, start, cell, weights, derivatives)
 
-    def longitude_stencil(lon):
-      # Clamped to the cells [-lon_shift, lon_shift - 1].
-      limit = float(layout.lon_shift)
-      lon = jnp.where(jnp.abs(lon) > limit, jnp.sign(lon) * limit, lon)
-      cell = jnp.minimum(jnp.floor(lon), limit - 1)
-      weights = lagrange_interpolation.uniform_lagrange_weights(
-          lon - cell, order
-      )
-      return weights, (cell - below, below)
-
-    def latitude_stencil(lat):
-      columns = [lat_table[0, n] for n in range(layout.lat_table_columns)]
-      constants = _lookup_cells(lat, columns, _num_constants(order))
-      cell, weights, _ = lagrange_interpolation.latitude_stencil_from_constants(
-          lat, constants, order, False
-      )
-      return weights, (cell - below, below)
-
-    store(index, longitude_stencil, lon)
-    store(index + 1, latitude_stencil, lat)
+    store(
+        index,
+        lambda x: _longitude_stencil(x, order, layout.lon_shift),
+        lon,
+    )
+    columns = [lat_table[0, n] for n in range(layout.lat_table_columns)]
+    store(index + 1, lambda x: _latitude_stencil(x, columns, order), lat)
     for g, source in enumerate(sources):
       columns = [
           _load(vertical[g][0], v // num_p * source.table_columns + n)
           for n in range(source.table_columns)
       ]
-      lower, upper, *columns, level = columns
-
-      def vertical_stencil(sigma):
-        sigma = jnp.minimum(jnp.maximum(sigma, lower), upper)  # pylint: disable=cell-var-from-loop
-        width = _num_constants(source.order, vertical=True)  # pylint: disable=cell-var-from-loop
-        stencil = lagrange_interpolation.vertical_stencil_from_constants(
-            sigma,
-            _lookup_cells(sigma, columns, width),  # pylint: disable=cell-var-from-loop
-            source.num_nodes,  # pylint: disable=cell-var-from-loop
-            source.order,  # pylint: disable=cell-var-from-loop
-            False,
-        )
-        start = stencil.indices[0] - level.astype(jnp.int32)  # pylint: disable=cell-var-from-loop
-        return stencil.weights, (start, stencil.bracket_offset)
-
-      store(index + 2 + g, vertical_stencil, sigma)
+      stencil = functools.partial(
+          _vertical_stencil,
+          columns=columns,
+          order=source.order,
+          num_nodes=source.num_nodes,
+      )
+      store(index + 2 + g, stencil, sigma)
 
   def visit_register(step, refs, v, index, visit):
     """Calls `visit(g, refs, position)` for every source of a register."""
@@ -1054,6 +1213,27 @@ def _make_kernels(layout: _KernelLayout):
           ),
       )
 
+  def tangent_kernel(*refs):
+    fields, inputs, refs = parse(refs)
+    field_tangents, refs = refs[: len(sources)], refs[len(sources) :]
+    query_tangents, refs = refs[:3], refs[3:]
+    out, ring, stencils, ranges, *scratch = refs
+    ring_tangent = scratch.pop()
+    step = pl.program_id(0)
+    ingest(fields, ring, step)
+    ingest(field_tangents, ring_tangent, step)
+
+    @pl.when(~is_filling(step))
+    def _():
+      visit_registers(
+          step,
+          (*inputs, (ring, scratch), stencils, ranges),
+          lambda v, g, refs, position: push_forward_source(
+              g, refs, (ring_tangent, query_tangents), out, v, position
+          ),
+          with_derivatives=True,
+      )
+
   def start_row(ring_ct, step):
     row = step & (layout.ring_rows - 1)
     zero = jnp.zeros(_REGISTER, jnp.float32)
@@ -1109,7 +1289,7 @@ def _make_kernels(layout: _KernelLayout):
     def _():
       finish_row(ring_ct, field_cts, step)
 
-  return kernel, adjoint_kernel
+  return kernel, tangent_kernel, adjoint_kernel
 
 
 def _scattered_registers(layout: _KernelLayout) -> tuple[int, int, int]:
@@ -1175,8 +1355,13 @@ def _channel_chunks(
   ]
 
 
-def _call_kernel(inputs, layout: _KernelLayout, interpret: bool, out_ct=None):
-  """Calls the kernel, or its adjoint if given a cotangent `out_ct`."""
+def _call_kernel(
+    inputs, layout: _KernelLayout, interpret: bool, out_ct=None, tangents=None
+):
+  """Calls the kernel, its adjoint for `out_ct`, or its derivative.
+
+  The derivative is that along `tangents`, of the fields and of the queries.
+  """
   fields, queries, lat_table, vertical = inputs
   lift, window_rows = layout.lift, layout.window_rows
   num_rows = lat_table.shape[0]
@@ -1201,24 +1386,31 @@ def _call_kernel(inputs, layout: _KernelLayout, interpret: bool, out_ct=None):
   args += [(x, arrival_row) for x in (*queries, lat_table)]
   args += [(x, constant) for x in jax.tree.leaves(vertical)]
 
+  with_derivatives = out_ct is not None or tangents is not None
   scratch = lambda n: pltpu.VMEM((n * _SUBLANES, _LANES), jnp.float32)
   ring = scratch(layout.ring_registers(channels))
   num_stencils = min(lift.registers, _BATCH) * (2 + len(layout.sources))
   scratch_shapes = [
       ring,
-      scratch(_stencil_registers(layout, adjoint=out_ct is not None)),
+      scratch(_stencil_registers(layout, with_derivatives)),
       pltpu.VMEM((num_stencils * 2, _LANES), jnp.float32),
   ]
   stencil = [scratch(n) for n in _scattered_registers(layout)]
 
   as_struct = lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32)
-  kernel, adjoint_kernel = _make_kernels(layout)
+  kernel, tangent_kernel, adjoint_kernel = _make_kernels(layout)
   if out_ct is None:
     shape = (num_rows, channels * lift.registers * _SUBLANES, _LANES)
     out = jax.ShapeDtypeStruct(shape, jnp.float32)
     out_specs = spec(out, arrival_row)
     num_steps = layout.num_steps
-    scratch_shapes += stencil * 2
+    if tangents is None:
+      scratch_shapes += stencil * 2
+    else:
+      kernel = tangent_kernel
+      args += [(x, source_row) for x in tangents[0]]
+      args += [(x, arrival_row) for x in tangents[1]]
+      scratch_shapes += stencil * 3 + [ring]
   else:
     kernel = adjoint_kernel
     args.append((out_ct, arrival_row))
@@ -1238,84 +1430,455 @@ def _call_kernel(inputs, layout: _KernelLayout, interpret: bool, out_ct=None):
   )(*(x for x, _ in args))
 
 
-def _interpolate_lifted(
-    fields, queries, tables, layout: _KernelLayout, interpret: bool
-):
-  """The kernel's output, with the adjoint kernel as its derivative.
+def _channels(layout: _KernelLayout) -> int:
+  return sum(s.channels for s in layout.sources)
 
-  Args:
-    fields: per source, [step, channel * registers * 8, 128] rows.
-    queries: the lifted `_Queries`.
-    tables: the `_latitude_table` and per source the lifted `_level_table` and
-      bound reference (or None). They are taken as constant.
-    layout: static geometry of the kernel.
-    interpret: whether to run the Pallas interpreter.
 
-  Returns:
-    [row, channel * registers * 8, 128] values.
+def _field_shapes(layout: _KernelLayout) -> list[tuple[int, int, int]]:
+  """Shapes of the lifted fields: [step, channel * registers * 8, 128]."""
+  lift = layout.lift
+  return [
+      (
+          layout.num_steps,
+          s.channels * (lift.m + s.extra_level) * lift.p * _SUBLANES,
+          _LANES,
+      )
+      for s in layout.sources
+  ]
+
+
+def _chunks(layout: _KernelLayout, tables, two_rings: bool):
+  """Splits the channels into groups whose scratch memory fits.
+
+  Yields for each group a function that takes these channels from fields, one
+  that takes them from outputs, the tables, and the layout.
   """
+  lat_table, vertical = tables
+  layout = _fit_ring(layout, two_rings)
   ends = np.cumsum([0] + [s.channels for s in layout.sources])
-
-  def chunks(fields, queries, tables, adjoint):
-    """Yields channel groups, and the inputs and layout of the kernel."""
-    lat_table, vertical = tables
-    ring_layout = _fit_ring(layout, adjoint)
-    for chunk in _channel_chunks(ring_layout, adjoint):
-      statics = [
-          layout.sources[g].slice_channels(start, stop)
-          for g, start, stop in chunk
-      ]
-      slices = []
-      for g, start, stop in chunk:
-        size = fields[g].shape[1] // layout.sources[g].channels
-        slices.append(slice(start * size, stop * size))
-      chunk_vertical = [
-          (vertical[g][0], vertical[g][1] if s.has_reference else None)
-          for (g, _, _), s in zip(chunk, statics)
-      ]
-      values = [fields[g][:, at] for (g, _, _), at in zip(chunk, slices)]
-      yield (
-          chunk,
-          (values, queries, lat_table, chunk_vertical),
-          dataclasses.replace(ring_layout, sources=tuple(statics)),
-      )
-
-  @jax.custom_vjp
-  def function(*args):
-    results = [
-        _call_kernel(inputs, chunk_layout, interpret)
-        for _, inputs, chunk_layout in chunks(*args, adjoint=False)
+  size = layout.lift.registers * _SUBLANES
+  for chunk in _channel_chunks(layout, two_rings):
+    statics = [
+        layout.sources[g].slice_channels(start, stop)
+        for g, start, stop in chunk
     ]
-    return jnp.concatenate(results, axis=1)
 
-  def forward(*args):
-    return function(*args), args
+    def take_fields(fields, chunk=chunk):
+      result = []
+      for g, start, stop in chunk:
+        n = fields[g].shape[1] // layout.sources[g].channels
+        result.append(fields[g][:, start * n : stop * n])
+      return result
 
-  def backward(args, out_ct):
-    fields, queries, _ = args
-    size = layout.lift.registers * _SUBLANES
-    field_cts = [[] for _ in fields]
-    query_cts = []
-    for chunk, inputs, chunk_layout in chunks(*args, adjoint=True):
+    def take_outputs(out, chunk=chunk):
       first = ends[chunk[0][0]] + chunk[0][1]
-      channels = sum(s.channels for s in chunk_layout.sources)
-      cts = _call_kernel(
-          inputs,
-          chunk_layout,
-          interpret,
-          out_ct[:, first * size : (first + channels) * size],
-      )
-      for (g, _, _), ct in zip(chunk, cts):
-        field_cts[g].append(ct)
-      query_cts.append(cts[len(chunk) :])
-    return (
-        [jnp.concatenate(x, axis=1) for x in field_cts],
-        type(queries)(*(_sum(x) for x in zip(*query_cts))),
-        None,  # The tables are constant.
+      last = ends[chunk[-1][0]] + chunk[-1][2]
+      return out[:, first * size : last * size]
+
+    chunk_vertical = [
+        (vertical[g][0], vertical[g][1] if s.has_reference else None)
+        for (g, _, _), s in zip(chunk, statics)
+    ]
+    yield (
+        chunk,
+        take_fields,
+        take_outputs,
+        (lat_table, chunk_vertical),
+        dataclasses.replace(layout, sources=tuple(statics)),
     )
 
-  function.defvjp(forward, backward)
-  return function(fields, queries, tables)
+
+#  Differentiation. The kernels are a JAX primitive, of which `name` is one of:
+#
+#    interpolate(fields, queries, tables)
+#    push_forward(fields, queries, tables, field_tangents, query_tangents)
+#    pull_back(fields, queries, tables, cotangent)
+#    spread(queries, tables, cotangent)
+#
+#  `push_forward` is the derivative of `interpolate`. It is linear in the
+#  tangents, and its transpose is `pull_back`, which returns cotangents of the
+#  fields and queries. So each first derivative takes one kernel call.
+#
+#  Derivatives of these are sums of the same functions with derivatives of the
+#  weights, `layout.derivative`. Without a limiter, `interpolate` is linear in
+#  the fields, with the transpose `spread`. Where the limiter is active, the
+#  output is linear in the fields too, for a given set of points that attain the
+#  bound. `layout.output_mask` gives these outputs.
+#
+#  The tables are taken as constant.
+
+_NUM_LINEAR = {'interpolate': 1, 'push_forward': 2, 'pull_back': 1, 'spread': 1}
+
+
+def _evaluate(name: str, layout: _KernelLayout, interpret: bool, *args):
+  """Calls the kernel, once per group of channels."""
+  if name == 'spread':
+    # The adjoint kernel, ignoring what it returns for the queries.
+    fields = [jnp.zeros(s, jnp.float32) for s in _field_shapes(layout)]
+    return _evaluate('pull_back', layout, interpret, fields, *args)[0]
+
+  fields, queries, tables, *rest = args
+  results = []
+  chunks = _chunks(layout, tables, two_rings=name != 'interpolate')
+  for chunk, take_fields, take_outputs, chunk_tables, chunk_layout in chunks:
+    kwargs = {}
+    if name == 'push_forward':
+      kwargs['tangents'] = (take_fields(rest[0]), rest[1])
+    elif name == 'pull_back':
+      kwargs['out_ct'] = take_outputs(rest[0])
+    inputs = (take_fields(fields), queries, *chunk_tables)
+    result = _call_kernel(inputs, chunk_layout, interpret, **kwargs)
+    results.append((chunk, result))
+  if name != 'pull_back':
+    return jnp.concatenate([x for _, x in results], axis=1)
+
+  field_cts = [[] for _ in fields]
+  for chunk, cts in results:
+    for (g, _, _), ct in zip(chunk, cts):
+      field_cts[g].append(ct)
+  query_cts = zip(*(cts[len(chunk) :] for chunk, cts in results))
+  return (
+      [jnp.concatenate(x, axis=1) for x in field_cts],
+      _Queries(*(_sum(x) for x in query_cts)),
+  )
+
+
+_kernel_p = core.Primitive('semi_lagrangian_pallas')
+_kernel_p.multiple_results = True
+
+
+def _bind(name: str, layout: _KernelLayout, interpret: bool, *args, batch=()):
+  """Applies the primitive.
+
+  Args:
+    name: which function, see above.
+    layout: static geometry of the kernel.
+    interpret: whether to run the Pallas interpreter.
+    *args: arguments of the function.
+    batch: one item per batch axis: whether the tables have it too. The others
+      always do. Batch axes come first; the last item is for the first axis.
+
+  Returns:
+    The results of the function.
+  """
+  leaves, structure = jax.tree.flatten(args)
+  results = _kernel_p.bind(
+      *leaves,
+      name=name,
+      layout=layout,
+      interpret=interpret,
+      structure=structure,
+      batch=batch,
+  )
+  if name == 'pull_back':
+    return list(results[:-3]), _Queries(*results[-3:])
+  return list(results) if name == 'spread' else results[0]
+
+
+def _batched(function, batch, tables_index: int, num_args: int):
+  """Maps `function` over the batch axes."""
+  for tables in batch:
+    axes = [0] * num_args
+    if not tables:
+      axes[tables_index] = None
+    function = jax.vmap(function, tuple(axes))
+  return function
+
+
+def _tables_index(name: str) -> int:
+  return 1 if name == 'spread' else 2
+
+
+def _kernel_impl(*leaves, name, layout, interpret, structure, batch):
+  args = jax.tree.unflatten(structure, leaves)
+  function = functools.partial(_evaluate, name, layout, interpret)
+  function = _batched(function, batch, _tables_index(name), len(args))
+  return jax.tree.leaves(function(*args))
+
+
+def _kernel_abstract_eval(*leaves, name, layout, interpret, structure, batch):
+  """Shapes of the results."""
+  del interpret
+  args = jax.tree.unflatten(structure, leaves)
+  query = args[_tables_index(name) - 1][0]
+  batch_shape, (num_rows, size, _) = query.shape[: len(batch)], query.shape[-3:]
+  out = (num_rows, _channels(layout) * size, _LANES)
+  shapes = {
+      'interpolate': [out],
+      'push_forward': [out],
+      'pull_back': _field_shapes(layout) + [query.shape[-3:]] * 3,
+      'spread': _field_shapes(layout),
+  }[name]
+  return [query.update(shape=batch_shape + shape) for shape in shapes]
+
+
+def _kernel_batching(leaves, dims, *, name, structure, batch, **params):
+  """Adds a batch axis to all arguments, except for tables without one."""
+  size = next(
+      x.shape[d] for x, d in zip(leaves, dims) if d is not None
+  )
+
+  def add_axis(x, d):
+    if d is None:
+      return jnp.broadcast_to(x, (size,) + x.shape)
+    return jnp.moveaxis(x, d, 0)
+
+  is_table = _is_argument(structure, _tables_index(name))
+  batched_tables = any(
+      d is not None for d, t in zip(dims, is_table) if t
+  )
+  leaves = [
+      x if table and not batched_tables else add_axis(x, d)
+      for x, d, table in zip(leaves, dims, is_table)
+  ]
+  results = _kernel_p.bind(
+      *leaves,
+      name=name,
+      structure=structure,
+      batch=batch + (batched_tables,),
+      **params,
+  )
+  return results, [0] * len(results)
+
+
+def _is_argument(structure, index: int) -> list[bool]:
+  """Whether each leaf belongs to the argument `index`."""
+  leaves = range(structure.num_leaves)
+  selected = jax.tree.leaves(jax.tree.unflatten(structure, leaves)[index])
+  return [n in selected for n in leaves]
+
+
+def _kernel_jvp(
+    leaves, leaf_tangents, *, name, layout, interpret, structure, batch
+):
+  """The value and derivative along `leaf_tangents`."""
+  args = jax.tree.unflatten(structure, leaves)
+  bind = functools.partial(_bind, batch=batch)
+  value = bind(name, layout, interpret, *args)
+  active = [not isinstance(t, ad.Zero) for t in leaf_tangents]
+  linear = [False] * len(leaves)
+  for n in range(len(args) - _NUM_LINEAR[name], len(args)):
+    if name != 'interpolate':
+      linear = [a or b for a, b in zip(linear, _is_argument(structure, n))]
+  if name == 'interpolate' and not layout.limited:
+    linear = _is_argument(structure, 0)
+  tables = _is_argument(structure, _tables_index(name))
+  active = [a and not t for a, t in zip(active, tables)]
+
+  if not any(active):
+    tangent = jax.tree.map(jnp.zeros_like, value)
+  elif all(l for a, l in zip(active, linear) if a):
+    new = [
+        ad.instantiate_zeros(t) if l else x
+        for x, t, l in zip(leaves, leaf_tangents, linear)
+    ]
+    new = jax.tree.unflatten(structure, new)
+    tangent = bind(name, layout, interpret, *new)
+  elif name == 'interpolate':
+    new = [ad.instantiate_zeros(t) for t in leaf_tangents]
+    d_fields, d_queries, _ = jax.tree.unflatten(structure, new)
+    tangent = bind(
+        'push_forward', layout, interpret, *args, d_fields, d_queries
+    )
+  else:
+    function = functools.partial(_EXPANSIONS[name], layout, interpret)
+    function = _batched(function, batch, _tables_index(name), len(args))
+
+    def of_active(*xs):
+      xs = iter(xs)
+      new = [next(xs) if a else x for x, a in zip(leaves, active)]
+      return function(*jax.tree.unflatten(structure, new))
+
+    _, tangent = jax.jvp(
+        of_active,
+        [x for x, a in zip(leaves, active) if a],
+        [t for t, a in zip(leaf_tangents, active) if a],
+    )
+  return jax.tree.leaves(value), jax.tree.leaves(tangent)
+
+
+def _kernel_transpose(
+    cts, *leaves, name, layout, interpret, structure, batch
+):
+  """Cotangents of the arguments in which the function is linear."""
+  cts = [ad.instantiate_zeros(ct) for ct in cts]
+  args = jax.tree.unflatten(structure, leaves)
+  bind = functools.partial(_bind, batch=batch)
+  if name == 'interpolate':
+    assert not layout.limited
+    result = bind('spread', layout, interpret, *args[1:], *cts), None, None
+  elif name == 'push_forward':
+    result = bind('pull_back', layout, interpret, *args[:3], *cts)
+    result = None, None, None, *result
+  elif name == 'pull_back':
+    ct = bind(
+        'push_forward', layout, interpret, *args[:3], cts[:-3],
+        _Queries(*cts[-3:]),
+    )
+    result = None, None, None, ct
+  else:
+    ct = bind('interpolate', layout, interpret, cts, *args[:2])
+    result = None, None, ct
+  flat = []
+  for n, x in enumerate(result):
+    size = sum(_is_argument(structure, n))
+    flat += [None] * size if x is None else jax.tree.leaves(x)
+  return [
+      ct if isinstance(x, ad.UndefinedPrimal) else None
+      for x, ct in zip(leaves, flat)
+  ]
+
+
+_kernel_p.def_impl(_kernel_impl)
+_kernel_p.def_abstract_eval(_kernel_abstract_eval)
+batching.primitive_batchers[_kernel_p] = _kernel_batching
+ad.primitive_jvps[_kernel_p] = _kernel_jvp
+ad.primitive_transposes[_kernel_p] = _kernel_transpose
+mlir.register_lowering(
+    _kernel_p, mlir.lower_fun(_kernel_impl, multiple_results=True)
+)
+
+
+#  Expansions of the functions above in terms of `interpolate` and `spread`. They
+#  are equal in value, and only used to differentiate further.
+
+
+def _derivatives(layout: _KernelLayout) -> list[_KernelLayout]:
+  """The derivatives by longitude, latitude and level, without limiter."""
+  sources = tuple(
+      dataclasses.replace(s, limited_start=s.channels, has_reference=False)
+      for s in layout.sources
+  )
+  return [
+      dataclasses.replace(
+          layout,
+          sources=sources,
+          derivative=tuple(
+              n + (axis == k) for k, n in enumerate(layout.derivative)
+          ),
+      )
+      for axis in range(3)
+  ]
+
+
+def _per_channel(x: jax.Array, layout: _KernelLayout) -> jax.Array:
+  """Repeats an array like the queries for each channel."""
+  return jnp.tile(x, (1, _channels(layout), 1))
+
+
+def _over_channels(x: jax.Array, layout: _KernelLayout) -> jax.Array:
+  """Sums an array like the output over the channels."""
+  shape = (x.shape[0], _channels(layout), -1, _LANES)
+  return x.reshape(shape).sum(axis=1)
+
+
+def _limiter_terms(layout, interpret, fields, queries, tables):
+  """Where the limiter is active, and the derivative of the bounds by level.
+
+  The bounds shift by the reference at the level of the source, and the output
+  by minus the reference at the level of the query.
+  """
+  frozen = lax.stop_gradient((fields, queries, tables))
+  mask = _bind(
+      'interpolate', dataclasses.replace(layout, output_mask=True), interpret,
+      *frozen,
+  )
+  references = []
+  for x, (_, reference), source in zip(fields, tables[1], layout.sources):
+    shape = _field_shapes(layout)[len(references)]
+    if reference is None or not source.has_reference:
+      references.append(jnp.zeros(shape, x.dtype))
+      continue
+    slots = layout.lift.m + source.extra_level
+    # [M * 8, 128] -> [step, channel, slot, p, 8, 128]
+    y = reference.reshape(layout.lift.m, 1, _SUBLANES, _LANES)
+    y = jnp.concatenate([y, y[:1]])[:slots]
+    y = jnp.broadcast_to(
+        y, (shape[0], source.channels, slots, layout.lift.p) + y.shape[-2:]
+    )
+    references.append(y.reshape(shape))
+  by_level = _bind(
+      'interpolate', _derivatives(layout)[2], interpret, references, queries,
+      tables,
+  )
+  return mask, -by_level
+
+
+def _expanded_push_forward(
+    layout, interpret, fields, queries, tables, field_tangents, query_tangents
+):
+  """`push_forward` as a sum over derivatives of the weights."""
+  derivatives = _derivatives(layout)
+  plain = dataclasses.replace(derivatives[0], derivative=layout.derivative)
+  tangent = _bind(
+      'interpolate', plain, interpret, field_tangents, queries, tables
+  )
+  for derivative, dx in zip(derivatives, query_tangents):
+    slope = _bind('interpolate', derivative, interpret, fields, queries, tables)
+    tangent += slope * _per_channel(dx, layout)
+  if layout.limited:
+    mask, by_level = _limiter_terms(layout, interpret, fields, queries, tables)
+    bound = _bind(
+        'push_forward', layout, interpret,
+        *lax.stop_gradient((fields, queries, tables)), field_tangents,
+        jax.tree.map(jnp.zeros_like, query_tangents),
+    )
+    bound += by_level * _per_channel(query_tangents.sigma, layout)
+    tangent = jnp.where(mask > 0, bound, tangent)
+  return tangent
+
+
+def _expanded_pull_back(layout, interpret, fields, queries, tables, out_ct):
+  """`pull_back` as a sum over derivatives of the weights."""
+  derivatives = _derivatives(layout)
+  plain = dataclasses.replace(derivatives[0], derivative=layout.derivative)
+  limited_ct = jnp.zeros_like(out_ct)
+  if layout.limited:
+    mask, by_level = _limiter_terms(layout, interpret, fields, queries, tables)
+    limited_ct = jnp.where(mask > 0, out_ct, 0)
+    out_ct = jnp.where(mask > 0, 0, out_ct)
+  field_cts = _bind('spread', plain, interpret, queries, tables, out_ct)
+  query_cts = []
+  for derivative in derivatives:
+    slope = _bind('interpolate', derivative, interpret, fields, queries, tables)
+    query_cts.append(_over_channels(slope * out_ct, layout))
+  if layout.limited:
+    bound_cts, _ = _bind(
+        'pull_back', layout, interpret,
+        *lax.stop_gradient((fields, queries, tables)), limited_ct,
+    )
+    field_cts = [a + b for a, b in zip(field_cts, bound_cts)]
+    query_cts[2] += _over_channels(by_level * limited_ct, layout)
+  return field_cts, _Queries(*query_cts)
+
+
+def _expanded_spread(layout, interpret, queries, tables, out_ct):
+  """`spread`, with its derivative as a sum of calls of `spread`."""
+  derivatives = _derivatives(layout)
+
+  @jax.custom_jvp
+  def function(queries, out_ct):
+    return _bind('spread', layout, interpret, queries, tables, out_ct)
+
+  @function.defjvp
+  def function_jvp(primals, tangents):  # pylint: disable=unused-variable
+    queries, out_ct = primals
+    query_tangents, ct_tangent = tangents
+    tangent = function(queries, ct_tangent)
+    for derivative, dx in zip(derivatives, query_tangents):
+      ct = out_ct * _per_channel(dx, layout)
+      x = _bind('spread', derivative, interpret, queries, tables, ct)
+      tangent = [a + b for a, b in zip(tangent, x)]
+    return function(*primals), tangent
+
+  return function(queries, out_ct)
+
+
+_EXPANSIONS = {
+    'push_forward': _expanded_push_forward,
+    'pull_back': _expanded_pull_back,
+    'spread': _expanded_spread,
+}
 
 
 def _run_kernel(
@@ -1371,12 +1934,13 @@ def _run_kernel(
       reference = lift_levels(source.reference[block.levels, jnp.newaxis])
     vertical.append((lift_levels(table), reference))
   tables = (lat_table[:, jnp.newaxis], vertical)
-  result = _interpolate_lifted(
+  result = _bind(
+      'interpolate',
+      layout,
+      interpret,
       [lift_source(s) for s in sources],
       queries,
       jax.tree.map(lax.stop_gradient, tables),
-      layout,
-      interpret,
   )
   channels = sum(s.channels for s in layout.sources)
   result = lift.inverse(result.reshape(num_rows, channels, -1, _LANES))
