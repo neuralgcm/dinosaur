@@ -14,6 +14,7 @@
 
 """Tests for jax_numpy_utils."""
 import math
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -41,7 +42,10 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
   )
   def test_legacy_alias_normalization(self, precision, expected):
     x = np.zeros((2, 2), np.float32)
-    resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
+    with mock.patch.object(  # older GPUs always resolve to HIGHEST
+        jax_numpy_utils, '_gpu_supports_bf16_dot_algorithms', return_value=True
+    ):
+      resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
     self.assertEqual(resolved, expected)
 
   def test_float64_resolves_to_highest(self):
