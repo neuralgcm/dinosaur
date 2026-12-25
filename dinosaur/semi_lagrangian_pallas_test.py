@@ -331,8 +331,10 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       values, vjp = jax.vjp(function, inputs)
       return values, vjp(w)[0]
 
+    # `inputs` is an argument because libtpu 0.0.50 fails to compile gathers from
+    # constants in a loop for TPU v6e.
     @jax.jit
-    def values_and_derivative(v):
+    def values_and_derivative(inputs, v):
       return jax.jvp(reference, (inputs,), (v,))
 
     def dot(xs, ys):
@@ -343,7 +345,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     for n, x in enumerate(inputs):
       v = [jnp.zeros_like(y) for y in inputs]
       v[n] = normal(x)
-      expected, jv = values_and_derivative(tuple(v))
+      expected, jv = values_and_derivative(inputs, tuple(v))
       scale = np.sqrt(dot(jv, jv) * dot(w, w))
       with self.subTest(f'input {n}'):
         np.testing.assert_allclose(
