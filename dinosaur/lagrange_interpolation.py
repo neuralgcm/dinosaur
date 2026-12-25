@@ -29,6 +29,7 @@ public API in `semi_lagrangian` and may change without notice.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
 import functools
 import math
@@ -290,7 +291,7 @@ def _lagrange_weights_tuple(
   )
 
 
-def _uniform_lagrange_weights_tuple(
+def uniform_lagrange_weights(
     alpha: jax.Array, order: str
 ) -> tuple[jax.Array, ...]:
   """Closed-form Lagrange weights on unit-spaced nodes, `alpha` in [0, 1)."""
@@ -443,6 +444,50 @@ def _tpu_step_diff_one_hot(
   return oh_bool.astype(dtype)
 
 
+def latitude_cell_table(
+    phi_extended: np.ndarray,
+    order: str,
+    include_linear_fractions: bool,
+    dtype: jnp.dtype,
+) -> np.ndarray:
+  """Constants of the latitude stencil, one row per usable bracketing cell.
+
+  The columns are (node, 1 / cell width, cell index) for 'linear' and (four
+  nodes, four reciprocal Lagrange denominators, cell index[, 1 / cell width])
+  for 'cubic' order.
+  """
+  offsets = _stencil_offsets(order)
+  c_min = -int(offsets[0])
+  c_max = phi_extended.size - 1 - int(offsets[-1])
+  n_starts = c_max - c_min + 1
+  # Round nodes to `dtype` before computing denominators so the precomputed
+  # reciprocals match `phi - node` (partition of unity).
+  nodes = phi_extended.astype(dtype).astype(np.float64)
+  cell = np.arange(c_min, c_max + 1, dtype=np.float64)
+  if order == 'linear':
+    columns = [nodes[:-1], 1.0 / np.diff(nodes), cell]
+  else:
+    stencil = [nodes[a : a + n_starts] for a in range(4)]
+    inv_den = [
+        1.0 / math.prod(stencil[i] - stencil[j] for j in range(4) if j != i)
+        for i in range(4)
+    ]
+    columns = [*stencil, *inv_den, cell]
+    if include_linear_fractions:
+      columns.append(1.0 / (stencil[2] - stencil[1]))
+  return np.stack(columns, axis=-1)
+
+
+def _tpu_lookup(x: jax.Array, thresholds: jax.Array, table: Array) -> jax.Array:
+  """[column, ...] row of `table` for the interval that each `x` lies in."""
+  one_hot = _tpu_step_diff_one_hot(x, thresholds, x.dtype)
+  table = jnp.asarray(table, dtype=x.dtype)
+  precision = jax_numpy_utils.resolve_dot_precision(
+      None, one_hot, table, lhs_exact_in_bf16=True
+  )
+  return jnp.moveaxis(jnp.dot(one_hot, table, precision=precision), -1, 0)
+
+
 class HorizontalStencil(NamedTuple):
   """Horizontal interpolation stencil, with one array per stencil point.
 
@@ -474,6 +519,49 @@ class HorizontalStencil(NamedTuple):
   linear_fractions: tuple[jax.Array, jax.Array] | None
 
 
+def latitude_from_sin(sin_lat: jax.Array) -> jax.Array:
+  """Latitude of points given by the sine of their latitude."""
+  # Latitude via arctan2 rather than arcsin: for |sin_lat| within float
+  # rounding of 1 (a trajectory point on a pole), arcsin has an infinite
+  # derivative and its reverse-mode gradient becomes NaN. The epsilon keeps
+  # the gradient finite while perturbing the pole latitude by less than
+  # 1e-6 radians.
+  sin_lat = jnp.clip(sin_lat, -1, 1)
+  cos_lat = jnp.sqrt(jnp.maximum(1 - jnp.square(sin_lat), 1e-12))
+  return jnp.arctan2(sin_lat, cos_lat)
+
+
+def latitude_stencil_from_constants(
+    phi: jax.Array,
+    packed: Sequence[jax.Array],
+    order: str,
+    include_linear_fractions: bool,
+) -> tuple[jax.Array, tuple[jax.Array, ...], jax.Array | None]:
+  """Latitude part of `horizontal_stencil`, from `latitude_cell_table` rows.
+
+  Returns:
+    `(lat_cell, lat_weights, alpha_lat)`, the last one None unless requested.
+  """
+  if order == 'linear':
+    frac = (phi - packed[0]) * packed[1]
+    lat_cell = jnp.rint(packed[2]).astype(jnp.int32)
+    alpha_lat = frac if include_linear_fractions else None
+    return lat_cell, (1.0 - frac, frac), alpha_lat
+  d0 = phi - packed[0]
+  d1 = phi - packed[1]
+  d2 = phi - packed[2]
+  d3 = phi - packed[3]
+  lat_weights = (
+      d1 * d2 * d3 * packed[4],
+      d0 * d2 * d3 * packed[5],
+      d0 * d1 * d3 * packed[6],
+      d0 * d1 * d2 * packed[7],
+  )
+  lat_cell = jnp.rint(packed[8]).astype(jnp.int32)
+  alpha_lat = d1 * packed[9] if include_linear_fractions else None
+  return lat_cell, lat_weights, alpha_lat
+
+
 def horizontal_stencil(
     grid: spherical_harmonic.Grid,
     lon: Array,
@@ -492,14 +580,7 @@ def horizontal_stencil(
   """
   offsets = _stencil_offsets(order)
   lon = jnp.asarray(lon)
-  # Latitude via arctan2 rather than arcsin: for |sin_lat| within float
-  # rounding of 1 (a trajectory point on a pole), arcsin has an infinite
-  # derivative and its reverse-mode gradient becomes NaN. The epsilon keeps
-  # the gradient finite while perturbing the pole latitude by less than
-  # 1e-6 radians.
-  sin_lat = jnp.clip(jnp.asarray(sin_lat), -1, 1)
-  cos_lat = jnp.sqrt(jnp.maximum(1 - jnp.square(sin_lat), 1e-12))
-  phi = jnp.arctan2(sin_lat, cos_lat)
+  phi = latitude_from_sin(jnp.asarray(sin_lat))
   if lat_bounds is not None:
     # Clamped on φ itself (not on sin_lat before the arctan2, whose rounding
     # could move a point on a window edge into the next cell).
@@ -514,7 +595,7 @@ def horizontal_stencil(
   u_lon = (lon - lon0) * inv_lon_spacing
   lon_cell = jnp.floor(u_lon).astype(jnp.int32)
   alpha_lon = u_lon - lon_cell.astype(u_lon.dtype)
-  lon_weights = _uniform_lagrange_weights_tuple(alpha_lon, order)
+  lon_weights = uniform_lagrange_weights(alpha_lon, order)
   lon_indices = tuple((lon_cell + int(off)) % n_lon for off in offsets)
 
   # Latitude nodes are non-uniform; locate the bracketing ring on the
@@ -525,58 +606,19 @@ def horizontal_stencil(
   alpha_lat = None
   is_tpu = targets_tpu(grid)
   if is_tpu and phi_extended.size <= ONE_HOT_LOOKUP_MAX_NODES:
-    n_starts = c_max - c_min + 1
     thresholds = jnp.asarray(
         phi_extended[c_min + 1 : c_max + 1], dtype=phi.dtype
     )
-    oh_lat = _tpu_step_diff_one_hot(phi, thresholds, phi.dtype)
-    dot_prec = jax_numpy_utils.resolve_dot_precision(
-        None, oh_lat, oh_lat, lhs_exact_in_bf16=True
+    table = latitude_cell_table(
+        phi_extended, order, include_linear_fractions, phi.dtype
     )
-    # Round nodes to `phi.dtype` before computing denominators so the
-    # precomputed reciprocals match `phi - packed[..., i]` (partition of unity).
-    phi_ext_nodes = phi_extended.astype(phi.dtype).astype(np.float64)
-    cell_np = np.arange(c_min, c_max + 1, dtype=np.float64)
-    if order == 'linear':
-      lin_np = np.stack(
-          [phi_ext_nodes[:-1], 1.0 / np.diff(phi_ext_nodes), cell_np], axis=-1
-      )
-      packed = jnp.dot(
-          oh_lat, jnp.asarray(lin_np, dtype=phi.dtype), precision=dot_prec
-      )
-      frac = (phi - packed[..., 0]) * packed[..., 1]
-      lat_cell = jnp.rint(packed[..., 2]).astype(jnp.int32)
-      lat_indices = (lat_cell, lat_cell + 1)
-      lat_weights = (1.0 - frac, frac)
-      if include_linear_fractions:
-        alpha_lat = frac
-    else:
-      nodes_np = [phi_ext_nodes[a : a + n_starts] for a in range(4)]
-      inv_den_np = [
-          1.0 / math.prod(nodes_np[i] - nodes_np[j] for j in range(4) if j != i)
-          for i in range(4)
-      ]
-      cols_np = [*nodes_np, *inv_den_np, cell_np]
-      if include_linear_fractions:
-        cols_np.append(1.0 / (nodes_np[2] - nodes_np[1]))
-      cub_np = np.stack(cols_np, axis=-1)
-      packed = jnp.dot(
-          oh_lat, jnp.asarray(cub_np, dtype=phi.dtype), precision=dot_prec
-      )
-      d0 = phi - packed[..., 0]
-      d1 = phi - packed[..., 1]
-      d2 = phi - packed[..., 2]
-      d3 = phi - packed[..., 3]
-      lat_weights = (
-          d1 * d2 * d3 * packed[..., 4],
-          d0 * d2 * d3 * packed[..., 5],
-          d0 * d1 * d3 * packed[..., 6],
-          d0 * d1 * d2 * packed[..., 7],
-      )
-      lat_cell = jnp.rint(packed[..., 8]).astype(jnp.int32)
-      lat_indices = tuple(lat_cell + int(off) for off in offsets)
-      if include_linear_fractions:
-        alpha_lat = d1 * packed[..., 9]
+    lat_cell, lat_weights, alpha_lat = latitude_stencil_from_constants(
+        phi,
+        _tpu_lookup(phi, thresholds, table),
+        order,
+        include_linear_fractions,
+    )
+    lat_indices = tuple(lat_cell + int(off) for off in offsets)
   else:
     phi_ext_jax = jnp.asarray(phi_extended, dtype=phi.dtype)
     lat_cell = _searchsorted_right_minus_one(phi_ext_jax, phi, is_tpu)
@@ -775,6 +817,93 @@ class VerticalStencil(NamedTuple):
   linear_fraction: jax.Array | None
 
 
+def vertical_cell_table(
+    sigma_nodes: jax.Array, vertical_order: Literal['linear', 'cubic']
+) -> jax.Array:
+  """Constants of the vertical stencil, one row per cell.
+
+  The columns are (lower node, 1 / cell width, cell index) for 'linear' and
+  (four nodes, four reciprocal Lagrange denominators, cell index, lower node,
+  1 / cell width) for 'cubic' order, whose stencil is shifted to stay on the
+  axis in the first and last cell.
+  """
+  num_levels = sigma_nodes.shape[0]
+  cell_f = jnp.arange(num_levels - 1, dtype=sigma_nodes.dtype)
+  inv_w = 1.0 / (sigma_nodes[1:] - sigma_nodes[:-1])
+  if vertical_order == 'linear':
+    return jnp.stack([sigma_nodes[:-1], inv_w, cell_f], axis=-1)
+  nodes_cols = [
+      jnp.concatenate(
+          [
+              sigma_nodes[a : a + 1],
+              sigma_nodes[a : num_levels - 3 + a],
+              sigma_nodes[num_levels - 4 + a : num_levels - 3 + a],
+          ],
+          axis=0,
+      )
+      for a in range(4)
+  ]
+  inv_denoms = [
+      1.0 / math.prod(nodes_cols[i] - nodes_cols[j] for j in range(4) if j != i)
+      for i in range(4)
+  ]
+  return jnp.stack(
+      [*nodes_cols, *inv_denoms, cell_f, sigma_nodes[:-1], inv_w], axis=-1
+  )
+
+
+def vertical_stencil_from_constants(
+    sigma: jax.Array,
+    packed: Sequence[jax.Array],
+    num_levels: int,
+    vertical_order: Literal['linear', 'cubic'],
+    include_linear_fractions: bool,
+) -> VerticalStencil:
+  """`vertical_stencil` from the `vertical_cell_table` rows of the queries."""
+  if vertical_order == 'linear':
+    fraction = (sigma - packed[0]) * packed[1]
+    level_cell = jnp.rint(packed[2]).astype(jnp.int32)
+    return VerticalStencil(
+        indices=(level_cell, level_cell + 1),
+        weights=(1.0 - fraction, fraction),
+        bracket_offset=jnp.zeros_like(level_cell),
+        cell=level_cell,
+        linear_fraction=fraction if include_linear_fractions else None,
+    )
+  d0 = sigma - packed[0]
+  d1 = sigma - packed[1]
+  d2 = sigma - packed[2]
+  d3 = sigma - packed[3]
+  cubic_weights = (
+      d1 * d2 * d3 * packed[4],
+      d0 * d2 * d3 * packed[5],
+      d0 * d1 * d3 * packed[6],
+      d0 * d1 * d2 * packed[7],
+  )
+  level_cell = jnp.rint(packed[8]).astype(jnp.int32)
+  start = jnp.clip(level_cell - 1, 0, num_levels - 4)
+  level_indices = tuple(start + a for a in range(4))
+  fraction = (sigma - packed[9]) * packed[10]
+  bracket_offset = level_cell - start
+  boundary_cell = (level_cell == 0) | (level_cell == num_levels - 2)
+  level_weights = tuple(
+      jnp.where(
+          boundary_cell,
+          jnp.where(bracket_offset == a, 1.0 - fraction, 0.0)
+          + jnp.where(bracket_offset + 1 == a, fraction, 0.0),
+          cubic_weights[a],
+      )
+      for a in range(4)
+  )
+  return VerticalStencil(
+      indices=level_indices,
+      weights=level_weights,
+      bracket_offset=bracket_offset,
+      cell=level_cell,
+      linear_fraction=fraction if include_linear_fractions else None,
+  )
+
+
 def vertical_stencil(
     sigma: Array,
     sigma_nodes: Array,
@@ -807,79 +936,13 @@ def vertical_stencil(
       and (vertical_order == 'linear' or num_levels >= 4)
       and num_levels <= ONE_HOT_LOOKUP_MAX_NODES
   ):
-    n_cells = num_levels - 1
-    oh_cell = _tpu_step_diff_one_hot(sigma, sigma_nodes[1:-1], sigma.dtype)
-    cell_f = jnp.arange(n_cells, dtype=sigma.dtype)
-    inv_w = 1.0 / (sigma_nodes[1:] - sigma_nodes[:-1])
-    if vertical_order == 'linear':
-      lin_tbl = jnp.stack([sigma_nodes[:-1], inv_w, cell_f], axis=-1)
-      dot_prec = jax_numpy_utils.resolve_dot_precision(
-          None, oh_cell, lin_tbl, lhs_exact_in_bf16=True
-      )
-      packed = jnp.dot(oh_cell, lin_tbl, precision=dot_prec)
-      fraction = (sigma - packed[..., 0]) * packed[..., 1]
-      level_cell = jnp.rint(packed[..., 2]).astype(jnp.int32)
-      return VerticalStencil(
-          indices=(level_cell, level_cell + 1),
-          weights=(1.0 - fraction, fraction),
-          bracket_offset=jnp.zeros_like(level_cell),
-          cell=level_cell,
-          linear_fraction=fraction if include_linear_fractions else None,
-      )
-    nodes_cols = [
-        jnp.concatenate(
-            [
-                sigma_nodes[a : a + 1],
-                sigma_nodes[a : num_levels - 3 + a],
-                sigma_nodes[num_levels - 4 + a : num_levels - 3 + a],
-            ],
-            axis=0,
-        )
-        for a in range(4)
-    ]
-    inv_denoms = [
-        1.0
-        / math.prod(nodes_cols[i] - nodes_cols[j] for j in range(4) if j != i)
-        for i in range(4)
-    ]
-    cub_tbl = jnp.stack(
-        [*nodes_cols, *inv_denoms, cell_f, sigma_nodes[:-1], inv_w], axis=-1
-    )
-    dot_prec = jax_numpy_utils.resolve_dot_precision(
-        None, oh_cell, cub_tbl, lhs_exact_in_bf16=True
-    )
-    packed = jnp.dot(oh_cell, cub_tbl, precision=dot_prec)
-    d0 = sigma - packed[..., 0]
-    d1 = sigma - packed[..., 1]
-    d2 = sigma - packed[..., 2]
-    d3 = sigma - packed[..., 3]
-    cubic_weights = (
-        d1 * d2 * d3 * packed[..., 4],
-        d0 * d2 * d3 * packed[..., 5],
-        d0 * d1 * d3 * packed[..., 6],
-        d0 * d1 * d2 * packed[..., 7],
-    )
-    level_cell = jnp.rint(packed[..., 8]).astype(jnp.int32)
-    start = jnp.clip(level_cell - 1, 0, num_levels - 4)
-    level_indices = tuple(start + a for a in range(4))
-    fraction = (sigma - packed[..., 9]) * packed[..., 10]
-    bracket_offset = level_cell - start
-    boundary_cell = (level_cell == 0) | (level_cell == num_levels - 2)
-    level_weights = tuple(
-        jnp.where(
-            boundary_cell,
-            jnp.where(bracket_offset == a, 1.0 - fraction, 0.0)
-            + jnp.where(bracket_offset + 1 == a, fraction, 0.0),
-            cubic_weights[a],
-        )
-        for a in range(4)
-    )
-    return VerticalStencil(
-        indices=level_indices,
-        weights=level_weights,
-        bracket_offset=bracket_offset,
-        cell=level_cell,
-        linear_fraction=fraction if include_linear_fractions else None,
+    table = vertical_cell_table(sigma_nodes, vertical_order)
+    return vertical_stencil_from_constants(
+        sigma,
+        _tpu_lookup(sigma, sigma_nodes[1:-1], table),
+        num_levels,
+        vertical_order,
+        include_linear_fractions,
     )
 
   level_cell = _searchsorted_right_minus_one(sigma_nodes, sigma, is_tpu)

@@ -1,0 +1,160 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests of the Pallas interpolation kernel on sharded grids.
+
+The shards are fake CPU devices, on which the Pallas interpreter runs the
+kernel.
+"""
+
+import dataclasses
+import functools
+
+from absl.testing import absltest
+from absl.testing import parameterized
+import chex
+from dinosaur import semi_lagrangian
+from dinosaur import semi_lagrangian_pallas
+from dinosaur import semi_lagrangian_pallas_test
+from dinosaur import spherical_harmonic
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+_NUM_DEVICES = 8
+
+try:
+  chex.set_n_cpu_devices(_NUM_DEVICES)  # at top level for standalone pytest
+except RuntimeError:
+  pass  # The backend was initialized before; `setUp` checks the devices.
+
+
+def _sharded(grid, z, x, y):
+  devices = np.array(jax.devices()[: z * x * y]).reshape((z, x, y))
+  mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
+  return dataclasses.replace(
+      grid,
+      spmd_mesh=mesh,
+      spherical_harmonics_impl=functools.partial(
+          spherical_harmonic.FastSphericalHarmonics, nodal_shape_multiple=1
+      ),
+  )
+
+
+def _interpolate(fields, grid, *queries, levels, order='cubic', limited=False):
+  nodes, _ = semi_lagrangian_pallas_test._nodes(levels)
+  return semi_lagrangian.interpolate_3d(
+      fields,
+      grid,
+      *queries,
+      nodes,
+      order=order,
+      vertical_order=order,
+      limiter='quasi_monotone' if limited else None,
+      limiter_bound_reference=100 * nodes**2 if limited else None,
+      method='pallas',
+      max_lat_shift=2,
+      max_vertical_shift=2,
+  )
+
+
+def _values_and_gradients(grid, levels):
+  """Cubic interpolation, and its cotangents."""
+  fields, queries, _ = semi_lagrangian_pallas_test._setup(
+      grid, levels, 1, cells=2.5
+  )
+  weights = np.random.default_rng(2).standard_normal(fields.shape)
+  weights = jnp.asarray(weights, fields.dtype)
+
+  @jax.jit
+  def run(fields, *queries):
+    values, vjp = jax.vjp(
+        lambda f, *q: _interpolate(f, grid, *q, levels=levels),
+        fields,
+        *queries,
+    )
+    return values, vjp(weights)
+
+  return run(fields, *queries)
+
+
+class SemiLagrangianPallasShardingTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if len(jax.devices()) < _NUM_DEVICES:
+      self.skipTest(f'needs {_NUM_DEVICES} devices')
+    semi_lagrangian_pallas_test.set_up_kernel(self)
+
+  def _assert_close(self, actual, expected):
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+      np.testing.assert_allclose(a, b, atol=1e-5 * np.abs(b).max())
+
+  def test_values_and_gradients(self):
+    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    expected = _values_and_gradients(grid, 16)
+    for z, x, y in ((1, 1, 2), (2, 1, 1), (1, 2, 1)):
+      with self.subTest(f'{z=}, {x=}, {y=}'):
+        actual = _values_and_gradients(_sharded(grid, z, x, y), 16)
+        self._assert_close(actual, expected)
+
+  @parameterized.parameters(
+      dict(z=2, x=2, y=2, order='cubic', limited=True),
+      # Fewer rows per shard than the halo has.
+      dict(z=1, x=1, y=8),
+      # Fewer levels per shard than the halo has.
+      dict(z=4, x=1, y=1, levels=12),
+  )
+  def test_values(self, z, x, y, levels=16, order='linear', limited=False):
+    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+        grid, levels, 1, cells=2.5
+    )
+
+    def run(grid):
+      return _interpolate(
+          fields,
+          grid,
+          *queries,
+          levels=levels,
+          order=order,
+          limited=limited,
+      )
+
+    self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
+
+  def test_midpoint_winds(self):
+    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+        grid, 9, 3, cells=1.5
+    )
+    sigma_dot = jnp.concatenate([fields[0], fields[0, :1]]) / 30
+
+    def run(grid):
+      return jax.jit(
+          lambda *args: semi_lagrangian_pallas.interpolate_3d_wind_and_sigma_dot(
+              *args[:2],
+              grid,
+              *args[2:],
+              *semi_lagrangian_pallas_test._nodes(9),
+              max_lat_shift=1,
+              max_vertical_shift=1,
+          )
+      )(fields, sigma_dot, *queries)
+
+    self._assert_close(run(_sharded(grid, 1, 1, 2)), run(grid))
+
+
+if __name__ == '__main__':
+  absltest.main()

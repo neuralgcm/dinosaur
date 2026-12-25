@@ -2635,7 +2635,8 @@ class SemiLagrangianPrimitiveEquations(
       a barely-contracting iteration.
     interpolation_method: 'gather', 'matmul', or None (auto-selects 'matmul'
       on TPU or when `coords.spmd_mesh` shards a spatial axis, and 'gather'
-      otherwise).
+      otherwise). 'pallas' is a faster kernel for TPU (see
+      `semi_lagrangian.interpolate_3d`).
     max_lat_shift: maximum meridional displacement per step, in latitude
       cells: departure points further from their arrival row are clamped to
       this window (and trajectory midpoints to half of it) on every
