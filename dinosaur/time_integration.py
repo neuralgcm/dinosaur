@@ -430,6 +430,7 @@ def semi_lagrangian_settls(
     equation: SemiLagrangianImplicitExplicitODE,
     time_step: float,
     warm_start_departures: bool = True,
+    implicit_factor: float = 1.25,
 ) -> TimeStepFn:
   """Two-time-level SETTLS semi-Lagrangian stepper.
 
@@ -445,6 +446,13 @@ def semi_lagrangian_settls(
   one transport, one implicit solve — at the price of multistep memory and
   the residual extrapolation sensitivity that SETTLS manages but does not
   eliminate.
+
+  Gravity waves are only marginally stable if the implicit terms describe them
+  exactly, so that small residuals make them grow. The scheme is stable if the
+  implicit terms are too strong, as with a reference temperature well above the
+  actual ones (Simmons & Temperton 1997; IFS uses 350 K). Hence `L` stands for
+  the implicit terms times `implicit_factor` here, and `N` for the rest of the
+  tendencies. Their sum and the order of accuracy do not change.
 
   Trajectories use the midpoint iteration of `departure_points` with winds
   extrapolated to `t + dt/2` (`(3·V(x) − V_prev)/2`, as in Temperton et al.
@@ -468,11 +476,18 @@ def semi_lagrangian_settls(
       refinement compounds across steps, making the equations' default
       single departure iteration about as accurate as two cold ones; if
       disabled, raise `departure_iterations` to at least 2.
+    implicit_factor: factor that multiplies the implicit terms, compensated in
+      the explicit ones. The speed of the gravity waves treated implicitly grows
+      by the same factor, so the default acts like a reference temperature 1.5
+      times as high. With 1, the primitive equations can be unstable.
 
   Returns:
     Function mapping `(x, aux)` to the next `(x, aux)`.
 
   References:
+    Simmons, A. J. & Temperton, C. Stability of a two-time-level semi-implicit
+    integration scheme for gravity wave motion. Mon. Weather Rev. 125, 600-615
+    (1997).
     Hortal, M. The development and testing of a new two-time-level
     semi-Lagrangian scheme (SETTLS) in the ECMWF forecast model.
     Q. J. R. Meteorol. Soc. 128, 1671-1687 (2002).
@@ -487,10 +502,12 @@ def semi_lagrangian_settls(
       dep_prev = None
     n, v = equation.nonadvective_terms_and_velocities(x)
     l = equation.implicit_terms(x)
+    n = _subtract_implicit_excess(n, l, implicit_factor)
     v_mid = tree_map(lambda a, b: 1.5 * a - 0.5 * b, v, v_prev)
     departure = equation.departure_points(v_mid, dt, initial_guess=dep_prev)
     bracket = tree_map(
-        lambda xi, li, ni, pi: xi + 0.5 * dt * (li + 2 * ni - pi),
+        lambda xi, li, ni, pi: xi
+        + 0.5 * dt * (implicit_factor * li + 2 * ni - pi),
         x,
         l,
         n,
@@ -498,7 +515,7 @@ def semi_lagrangian_settls(
     )
     transported = equation.semi_lagrangian_transport(bracket, departure)
     combined = tree_map(lambda t, ni: t + 0.5 * dt * ni, transported, n)
-    x_next = equation.implicit_inverse(combined, 0.5 * dt)
+    x_next = equation.implicit_inverse(combined, 0.5 * implicit_factor * dt)
     if warm_start_departures:
       return (x_next, (n, v, departure))
     return (x_next, (n, v))
@@ -506,10 +523,22 @@ def semi_lagrangian_settls(
   return step_fn
 
 
+def _subtract_implicit_excess(
+    explicit: PyTreeState, implicit: PyTreeState, implicit_factor: float
+) -> PyTreeState:
+  """Explicit terms that go with `implicit_factor` times the implicit terms."""
+  if implicit_factor == 1:
+    return explicit
+  return tree_map(
+      lambda n, l: n - (implicit_factor - 1) * l, explicit, implicit
+  )
+
+
 def semi_lagrangian_settls_init(
     equation: SemiLagrangianImplicitExplicitODE,
     time_step: float,
     warm_start_departures: bool = True,
+    implicit_factor: float = 1.25,
 ) -> TimeStepFn:
   """Returns a function building the initial SETTLS step state.
 
@@ -529,6 +558,7 @@ def semi_lagrangian_settls_init(
       `semi_lagrangian_settls`. If True, the step state additionally
       carries the departure points of trajectories arriving at `x1` (from
       the initial winds `V(x0)`), warm-starting the first SETTLS step.
+    implicit_factor: must match the value passed to `semi_lagrangian_settls`.
 
   Returns:
     Function mapping an initial state `x0` to the `(x1, (N(x0), V(x0)))`
@@ -545,6 +575,9 @@ def semi_lagrangian_settls_init(
     n0, v0 = equation.nonadvective_terms_and_velocities(x0)
     dep0 = equation.departure_points(v0, time_step)
     x1 = rk2_step(x0, n0, v0, dep0)
+    if implicit_factor != 1:
+      l0 = equation.implicit_terms(x0)
+      n0 = _subtract_implicit_excess(n0, l0, implicit_factor)
     if warm_start_departures:
       return (x1, (n0, v0, dep0))
     return (x1, (n0, v0))

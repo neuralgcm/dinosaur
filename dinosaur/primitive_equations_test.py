@@ -1512,6 +1512,46 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
     )
     np.testing.assert_allclose(settls_final.sim_time, 48 * dt, rtol=1e-5)
 
+  def test_settls_is_stable_on_hybrid_levels(self):
+    """Gravity waves grow if a linear term is missing from the implicit ones.
+
+    An implicit factor of 1 leaves SETTLS no margin for such a term.
+    """
+    physics_specs = units.SimUnits.from_si()
+    grid = spherical_harmonic.Grid.T21()
+    vertical = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        16, p_top=10.0
+    )
+    coords = coordinate_systems.CoordinateSystem(grid, vertical)
+    init_fn, aux_features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state0 = (
+        init_fn()
+        + primitive_equations_states.baroclinic_perturbation_jw(
+            coords, physics_specs
+        )
+    )
+    equation = primitive_equations.SemiLagrangianPrimitiveEquationsHybrid(
+        aux_features[xarray_utils.REF_TEMP_KEY],
+        primitive_equations.truncated_modal_orography(
+            aux_features[xarray_utils.OROGRAPHY], coords
+        ),
+        coords,
+        physics_specs,
+    )
+    dt = self._nondim_minutes(physics_specs, 30)
+    init_fn = time_integration.semi_lagrangian_settls_init(
+        equation, dt, implicit_factor=1
+    )
+    step_fn = jax.jit(
+        time_integration.semi_lagrangian_settls(equation, dt, implicit_factor=1)
+    )
+    final, _ = time_integration.repeated(step_fn, 47)(init_fn(state0))
+    # measured 0.005, against 3 without the dependence of the geopotential on
+    # surface pressure
+    self.assertLess(np.abs(grid.to_nodal(final.divergence)).max(), 0.02)
+
   def test_sim_time_advances_by_dt_per_step(self):
     equation, _, state0 = self._setup(spherical_harmonic.Grid.T21())
     state0.sim_time = 0.0
