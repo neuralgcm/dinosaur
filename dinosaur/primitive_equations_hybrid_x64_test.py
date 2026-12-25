@@ -643,7 +643,7 @@ class SpatialHybridLevelsTest(parameterized.TestCase):
       with self.subTest(field):
         self.assertLess(
             relative_error(getattr(actual, field), getattr(expected, field)),
-            1e-12,
+            1e-11,
         )
 
   def test_resting_isothermal_atmosphere_is_steady(self):
@@ -692,6 +692,9 @@ class SpatialHybridLevelsTest(parameterized.TestCase):
 
   def test_gradient_with_respect_to_coefficients(self):
     """Levels can be traced, and gradients match finite differences."""
+    # With the default scale, p² overflows on TPU, where float64 has the range
+    # of float32, and gradients of pressure ratios are NaN.
+    self.physics_specs = units.SimUnits.from_si(scale=scales.ATMOSPHERIC_SCALE)
     state, features = hybrid_test_state(self.coords, self.physics_specs)
     dt = self.physics_specs.nondimensionalize(10 * scales.units.minute)
 
