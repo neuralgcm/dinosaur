@@ -2425,8 +2425,11 @@ def _transport_state(
           num_low_order=len(nodal_names) if with_low_order_tracers else 0,
       )
   )
+  # Hold out the large mean of `ln pₛ` to avoid float32 rounding errors.
+  log_sp = jnp.asarray(state.log_surface_pressure)
+  log_sp_anomaly = log_sp.at[..., 0, 0].set(0)
   log_surface_pressure = _transport_log_surface_pressure(
-      equation, state.log_surface_pressure, departure
+      equation, log_sp_anomaly, departure
   )
 
   num_modal = len(modal_names)
@@ -2449,7 +2452,10 @@ def _transport_state(
       if with_low_order_tracers
   }
   result = transported.replace(
-      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers}
+      log_surface_pressure=(
+          transported.log_surface_pressure + (log_sp - log_sp_anomaly)
+      ),
+      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers},
   )
   return result, low_order_tracers
 
