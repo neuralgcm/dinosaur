@@ -15,11 +15,13 @@ authors = [
 ]
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 # TODO(shoyer): thin these down
 dependencies = [
-    "jax",
-    "jaxlib",
+    # Older versions give wrong float32 gradients of divisions by pressure:
+    # https://github.com/jax-ml/jax/issues/37909
+    "jax>=0.12.1",
+    "jaxlib>=0.12.1",
     "numpy",
     "pint",
     "scipy",
