@@ -423,5 +423,71 @@ class HybridCoordinatesTest(parameterized.TestCase):
     )
 
 
+class SpatialHybridLevelsTest(absltest.TestCase):
+
+  def test_from_uniform(self):
+    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(8)
+    spatial = hybrid_coordinates.SpatialHybridLevels.from_uniform(levels)
+    surface_pressure = np.linspace(600, 1000, 12).reshape(1, 4, 3)
+    x = np.random.RandomState(0).normal(size=(8, 4, 3))
+    self.assertEqual(spatial.layers, 8)
+    for name in ('pressure_boundaries', 'pressure_centers', 'layer_thickness'):
+      with self.subTest(name):
+        np.testing.assert_allclose(
+            getattr(spatial, name)(surface_pressure),
+            getattr(levels, name)(surface_pressure),
+            rtol=1e-5,
+        )
+    for fn in (
+        hybrid_coordinates.integral_over_pressure,
+        hybrid_coordinates.cumulative_integral_over_pressure,
+    ):
+      with self.subTest(fn.__name__):
+        np.testing.assert_allclose(
+            fn(x, surface_pressure, spatial),
+            fn(x, surface_pressure, levels),
+            rtol=1e-4,
+        )
+
+  def test_from_modal_parameters(self):
+    """Gradients match closed-form derivatives of a nonlinear function."""
+    grid = spherical_harmonic.Grid.with_wavenumbers(21)
+    lon, sin_lat = grid.nodal_mesh
+    cos_lat = np.sqrt(1 - sin_lat**2)
+    # q = cos(lat) sin(lon), cos(lat) ∇q = (cos(lat) cos(lon),
+    #                                       -cos(lat) sin(lat) sin(lon))
+    q = cos_lat * np.sin(lon)
+    cos_lat_grad_q = (cos_lat * np.cos(lon), -cos_lat * sin_lat * np.sin(lon))
+    weights = np.array([0.0, 1.0, 0.0])[:, np.newaxis, np.newaxis]
+
+    def coefficients_fn(params):
+      return (
+          100 * weights * jnp.exp(params['q']),
+          0.5 * weights * params['q'] ** 2,
+      )
+
+    levels = hybrid_coordinates.SpatialHybridLevels.from_modal_parameters(
+        coefficients_fn, {'q': grid.to_modal(q)}, grid
+    )
+    levels = levels.scale_pressure(2.0)
+    self.assertEqual(levels.layers, 2)
+    kwargs = dict(rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(
+        levels.a_boundaries, 200 * weights * np.exp(q), **kwargs
+    )
+    np.testing.assert_allclose(
+        levels.b_boundaries, 0.5 * weights * q**2, atol=1e-5
+    )
+    surface_pressure = 1000.0
+    actual = levels.cos_lat_grad_pressure(surface_pressure)
+    for i in range(2):
+      expected = (
+          weights
+          * (200 * np.exp(q) + surface_pressure * q)
+          * cos_lat_grad_q[i]
+      )
+      np.testing.assert_allclose(actual[i], expected, rtol=1e-4, atol=1e-2)
+
+
 if __name__ == '__main__':
   absltest.main()

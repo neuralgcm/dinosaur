@@ -19,6 +19,7 @@ from absl.testing import parameterized
 
 from dinosaur import coordinate_systems
 from dinosaur import held_suarez
+from dinosaur import hybrid_coordinates
 from dinosaur import primitive_equations
 from dinosaur import primitive_equations_states
 from dinosaur import scales
@@ -194,6 +195,37 @@ class HeldSuarezTest(parameterized.TestCase):
 
     explicit_terms = hs.explicit_terms(state)
     np.testing.assert_allclose(explicit_terms.log_surface_pressure, 0)
+
+  def test_held_suarez_forcing_spatial_levels(self):
+    """The forcing uses `spatial_levels` rather than `coords.vertical`."""
+    physics_specs = primitive_equations.PrimitiveEquationsSpecs.from_si()
+    grid = spherical_harmonic.Grid.T21()
+    reference_levels, levels = (
+        hybrid_coordinates.HybridCoordinates.analytic_levels(
+            12, sigma_exponent=sigma_exponent, stretch_exponent=0.5
+        )
+        for sigma_exponent in (1.0, 1.5)
+    )
+    coords = coordinate_systems.CoordinateSystem(grid, levels)
+    initial_state_fn, aux_features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state = initial_state_fn()
+    ref_temps = aux_features[xarray_utils.REF_TEMP_KEY]
+    expected = held_suarez.HeldSuarezForcingHybrid(
+        coords, physics_specs, ref_temps
+    ).explicit_terms(state)
+    actual = held_suarez.HeldSuarezForcingHybrid(
+        coordinate_systems.CoordinateSystem(grid, reference_levels),
+        physics_specs,
+        ref_temps,
+        spatial_levels=hybrid_coordinates.SpatialHybridLevels.from_uniform(
+            levels
+        ),
+    ).explicit_terms(state)
+    for field in ('vorticity', 'temperature_variation'):
+      x, y = getattr(actual, field), getattr(expected, field)
+      np.testing.assert_allclose(x, y, atol=1e-4 * np.abs(y).max())
 
 
 if __name__ == '__main__':

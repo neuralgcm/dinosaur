@@ -1841,11 +1841,26 @@ def _nodal_terrain_correction_grad(
     return grid.to_nodal(gx), grid.to_nodal(gy)
 
 
+def _column_average(weights: Array, x: Array) -> Array:
+  """Sums `x` over levels with weights that may vary horizontally.
+
+  Args:
+    weights: array of shape `[level]` or `[level, lon | 1, lat | 1]`.
+    x: array of shape `[level, lon, lat]`.
+
+  Returns:
+    Array of shape `[1, lon, lat]`.
+  """
+  if weights.ndim == 1:
+    return einsum('h,hml->ml', weights, x)[jnp.newaxis, ...]
+  return (weights * x).sum(axis=0, keepdims=True)
+
+
 def _terrain_advection_tendency(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
     state: State,
-    mean_wind_weights: np.ndarray,
+    mean_wind_weights: Array,
     *,
     nodal_cos_lat_u: tuple[Array, Array] | None = None,
 ) -> jnp.ndarray:
@@ -1876,8 +1891,8 @@ def _terrain_advection_tendency(
           nodal_cos_lat_grad,
       )
   )
-  mean = einsum('h,hml->ml', mean_wind_weights, u_dot_grad)
-  return grid.clip_wavenumbers(grid.to_modal(mean[jnp.newaxis, ...]))
+  mean = _column_average(mean_wind_weights, u_dot_grad)
+  return grid.clip_wavenumbers(grid.to_modal(mean))
 
 
 def _project_coupled_nodal_tracers(
@@ -1935,7 +1950,7 @@ def _nonadvective_terms_with_diagnostics(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
     state: State,
-    mean_wind_weights: np.ndarray,
+    mean_wind_weights: Array,
     *,
     is_hybrid: bool,
 ) -> tuple[State, Any, State]:
@@ -1967,7 +1982,7 @@ def _nonadvective_terms_with_diagnostics(
   if _uses_library_method(equation, 'explicit_nonadvective_terms'):
     if is_hybrid:
       aux_state = compute_diagnostic_state_hybrid(
-          modal_state, equation.nondim_coords
+          modal_state, equation.nondim_coords, equation.nondim_spatial_levels
       )
     else:
       aux_state = compute_diagnostic_state_sigma(modal_state, equation.coords)
@@ -2005,7 +2020,7 @@ def _semi_lagrangian_nonadvective_terms(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
     state: State,
-    mean_wind_weights: np.ndarray,
+    mean_wind_weights: Array,
     *,
     is_hybrid: bool = False,
 ) -> State:
@@ -2020,7 +2035,7 @@ def _semi_lagrangian_nonadvective_and_velocities(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
     state: State,
-    mean_wind_weights: np.ndarray,
+    mean_wind_weights: Array,
     *,
     is_hybrid: bool,
 ) -> tuple[State, NodalVelocities]:
@@ -2827,12 +2842,20 @@ def step_filter_excluding_nodal_tracers(
 ################################################################################
 
 
+HybridLevels = (
+    hybrid_coordinates.HybridCoordinates
+    | hybrid_coordinates.SpatialHybridLevels
+)
+
+
 @tree_math.struct
 class DiagnosticStateHybrid:
   """Stores nodal diagnostic values used to compute explicit tendencies.
 
   `surface_pressure` is the nodal surface pressure the other fields were
   computed with (`exp` of the nodal `log_surface_pressure`).
+  `cos_lat_grad_level_pressure` is `cos(lat) ∇p` at layer interfaces and fixed
+  surface pressure, or None on horizontally uniform levels, where it vanishes.
   """
 
   vorticity: Array
@@ -2846,6 +2869,7 @@ class DiagnosticStateHybrid:
   tracers: dict[str, Array]
   layer_pressure_thickness: Array
   surface_pressure: Array
+  cos_lat_grad_level_pressure: tuple[Array, Array] | None = None
 
 
 @jax.named_call
@@ -2878,7 +2902,7 @@ def _get_vertical_discretization_coeffs_numpy(
 
 @jax.named_call
 def _get_vertical_discretization_coeffs(
-    coordinates: hybrid_coordinates.HybridCoordinates,
+    coordinates: HybridLevels,
     p_surface: Array,
 ):
   """Computes coefficients for vertical discretization in Simmons & Burridge."""
@@ -2889,8 +2913,8 @@ def _get_vertical_discretization_coeffs(
   if np.ndim(p_surface) > 0:
     assert p_surface.ndim == 3
     # Make a, b broadcastable to p_surface with lon-lat dimensions.
-    a_boundaries = a_boundaries[:, np.newaxis, np.newaxis]
-    b_boundaries = b_boundaries[:, np.newaxis, np.newaxis]
+    a_boundaries = hybrid_coordinates.column_coefficients(a_boundaries)
+    b_boundaries = hybrid_coordinates.column_coefficients(b_boundaries)
 
   p_half_ref = a_boundaries + b_boundaries * p_surface
   dp_ref = jax_numpy_utils.diff(p_half_ref, axis=0)
@@ -2906,12 +2930,69 @@ def _get_vertical_discretization_coeffs(
   return alpha_k, log_p_interface_ratio
 
 
+def _level_slope_mass_divergence(
+    cos_lat_u: tuple[Array, Array],
+    cos_lat_grad_level_pressure: tuple[Array, Array],
+    grid: spherical_harmonic.Grid,
+) -> Array:
+  """Returns `v · ∇Δp` per layer at fixed surface pressure."""
+  u, v = cos_lat_u
+  grad_lon, grad_lat = cos_lat_grad_level_pressure
+  return grid.sec2_lat * (
+      u * jax_numpy_utils.diff(grad_lon, axis=0)
+      + v * jax_numpy_utils.diff(grad_lat, axis=0)
+  )
+
+
+def _level_slope_grad_log_pressure(
+    cos_lat_grad_level_pressure: tuple[Array, Array],
+    vertical_coeffs: tuple[Array, Array],
+    pressure_thickness: Array,
+) -> tuple[Array, Array]:
+  """Returns `cos(lat) ∇ln p` at layer centers and fixed surface pressure.
+
+  The general form of the Simmons & Burridge (1981) discretization is
+    ∇ln p_k = (ln(p_{k+½}/p_{k-½}) ∇p_{k-½} + α_k ∇Δp_k) / Δp_k
+  of which `_get_pgf_lps_coefficient` evaluates the part proportional to ∇pₛ.
+  Pairing it with the discrete hydrostatic equation makes the pressure gradient
+  force vanish in a resting isothermal atmosphere whatever the slope of the
+  levels, and using it in both the momentum and the thermodynamic equations
+  conserves energy.
+
+  Args:
+    cos_lat_grad_level_pressure: `cos(lat) ∇p` at interfaces and fixed surface
+      pressure.
+    vertical_coeffs: `(α, ln(p_{k+½}/p_{k-½}))`, as returned by
+      `_get_vertical_discretization_coeffs`.
+    pressure_thickness: layer thickness.
+  """
+  alpha, log_p_ratio = vertical_coeffs
+  lon, lat = (
+      (log_p_ratio * grad[:-1] + alpha * jax_numpy_utils.diff(grad, axis=0))
+      / pressure_thickness
+      for grad in cos_lat_grad_level_pressure
+  )
+  return lon, lat
+
+
 @jax.named_call
 def compute_diagnostic_state_hybrid(
     state: State,
     coords: coordinate_systems.CoordinateSystem,
+    spatial_levels: hybrid_coordinates.SpatialHybridLevels | None = None,
 ) -> DiagnosticStateHybrid:
-  """Computes DiagnosticState in nodal basis based on the modal `state`."""
+  """Computes DiagnosticState in nodal basis based on the modal `state`.
+
+  Args:
+    state: modal state.
+    coords: coordinate system with nondimensional hybrid levels.
+    spatial_levels: optional nondimensional horizontally varying levels, used
+      instead of `coords.vertical`.
+
+  Returns:
+    The diagnostic state.
+  """
+  levels = coords.vertical if spatial_levels is None else spatial_levels
 
   def to_nodal_fn(x):
     return coords.horizontal.to_nodal(x)
@@ -2940,8 +3021,8 @@ def compute_diagnostic_state_hybrid(
 
   # Hybrid vertical velocity / mass flux calculation.
   nodal_surface_pressure = jnp.exp(to_nodal_fn(state.log_surface_pressure))
-  delta_p = coords.vertical.layer_thickness(nodal_surface_pressure)  # pyrefly: ignore[missing-attribute]
-  delta_b = coords.vertical.sigma_thickness[:, np.newaxis, np.newaxis]  # pyrefly: ignore[missing-attribute]
+  delta_p = levels.layer_thickness(nodal_surface_pressure)  # pyrefly: ignore[missing-attribute]
+  delta_b = hybrid_coordinates.column_coefficients(levels.sigma_thickness)  # pyrefly: ignore[missing-attribute]
 
   # D_k = div(v * dp) = dp * div(v) + v . grad(dp)
   # grad(dp) = grad(da + db * ps) = db * ps * grad(ln ps)
@@ -2949,6 +3030,16 @@ def compute_diagnostic_state_hybrid(
       delta_p * nodal_divergence
       + delta_b * nodal_surface_pressure * nodal_u_dot_grad_log_sp
   )
+  if spatial_levels is None:
+    cos_lat_grad_level_pressure = None
+  else:
+    # grad(dp) has the additional term grad(da) + ps * grad(db).
+    cos_lat_grad_level_pressure = spatial_levels.cos_lat_grad_pressure(
+        nodal_surface_pressure
+    )
+    d_k += _level_slope_mass_divergence(
+        nodal_cos_lat_u, cos_lat_grad_level_pressure, coords.horizontal
+    )
   # M_{k+1/2} = - sum_{r=1}^k D_r + B_{k+1/2} sum_{r=1}^N D_r
   sum_d = jnp.sum(d_k, axis=0, keepdims=True)
   cumsum_d = jax_numpy_utils.cumsum(
@@ -2956,7 +3047,7 @@ def compute_diagnostic_state_hybrid(
   )
   # pad top with 0
   cumsum_d_padded = jnp.pad(cumsum_d, ((1, 0), (0, 0), (0, 0)))
-  b_boundaries = coords.vertical.b_boundaries[:, np.newaxis, np.newaxis]  # pyrefly: ignore[missing-attribute]
+  b_boundaries = hybrid_coordinates.column_coefficients(levels.b_boundaries)  # pyrefly: ignore[missing-attribute]
   mass_flux_full = -cumsum_d_padded + b_boundaries * sum_d
 
   return DiagnosticStateHybrid(
@@ -2971,6 +3062,7 @@ def compute_diagnostic_state_hybrid(
       tracers=tracers,  # pyrefly: ignore[unexpected-keyword]
       layer_pressure_thickness=delta_p,  # pyrefly: ignore[unexpected-keyword]
       surface_pressure=nodal_surface_pressure,  # pyrefly: ignore[unexpected-keyword]
+      cos_lat_grad_level_pressure=cos_lat_grad_level_pressure,  # pyrefly: ignore[unexpected-keyword]
   )
 
 
@@ -2999,7 +3091,7 @@ def get_geopotential_weights_hybrid(
 
 def get_geopotential_diff_hybrid(
     temperature: Array,
-    coordinates: hybrid_coordinates.HybridCoordinates,
+    coordinates: HybridLevels,
     ideal_gas_constant: float,
     p_surface: float | Array,
     method: str = 'dense',
@@ -3012,7 +3104,8 @@ def get_geopotential_diff_hybrid(
   Args:
     temperature: temperature (variation) to which the hydrostatic weights are
       applied.
-    coordinates: hybrid vertical coordinates.
+    coordinates: hybrid vertical coordinates. Horizontally varying levels
+      require the `'sparse'` method and a nodal `p_surface`.
     ideal_gas_constant: specific gas constant `R`.
     p_surface: surface pressure, a scalar (reference) or a nodal array.
     method: `'dense'` or `'sparse'` vertical matrix-vector product; `'dense'`
@@ -3075,7 +3168,7 @@ def get_geopotential_on_hybrid(
     clouds: typing.Array | None = None,
     *,
     nodal_orography: typing.Array,
-    coordinates: hybrid_coordinates.HybridCoordinates,
+    coordinates: HybridLevels,
     gravity_acceleration: float,
     ideal_gas_constant: float,
     water_vapor_gas_constant: float | None = None,
@@ -3245,7 +3338,7 @@ def get_temperature_implicit_hybrid(
 def _get_pgf_lps_coefficient(
     temperature: Array,
     surface_pressure: Array,
-    coords: hybrid_coordinates.HybridCoordinates,
+    coords: HybridLevels,
     R: float,
     *,
     vertical_coeffs: tuple[Array, Array] | None = None,
@@ -3270,8 +3363,8 @@ def _get_pgf_lps_coefficient(
   # Broadcast to match shape (layers, lat, lon)
   if np.ndim(surface_pressure) > 0:
     assert surface_pressure.ndim == 3
-    b_minus = b_minus[:, np.newaxis, np.newaxis]
-    db = db[:, np.newaxis, np.newaxis]
+    b_minus = hybrid_coordinates.column_coefficients(b_minus)
+    db = hybrid_coordinates.column_coefficients(db)
 
   dp = coords.layer_thickness(surface_pressure)
   # Avoid division by zero for empty layers
@@ -3397,6 +3490,16 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
   The `vertical_advection` field is accepted for backward compatibility but
   must be left at its default: hybrid levels always advect with the
   mass-flux form `hybrid_vertical_advection`.
+
+  With `spatial_levels`, the state is instead defined on levels whose
+  coefficients vary horizontally (in the units of `coords.vertical`, i.e.
+  `hpa_quantity`). Unlike `coords.vertical` these may be traced, e.g. learned.
+  The scheme retains its conservation properties and needs no additional
+  spherical harmonic transforms. `coords.vertical` then only provides the
+  reference levels of the implicit terms, which must be horizontally uniform
+  for the implicit solve to decouple between wavenumbers. Its difference from
+  the actual levels is treated explicitly, so `coords.vertical` should be close
+  to their horizontal mean: large departures limit the stable time step.
   """
 
   vertical_advection: Callable[..., jax.Array] = dataclasses.field(
@@ -3407,6 +3510,9 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
   )
   hpa_quantity: typing.Quantity = dataclasses.field(
       default=scales.units.hPa, kw_only=True
+  )
+  spatial_levels: hybrid_coordinates.SpatialHybridLevels | None = (
+      dataclasses.field(default=None, kw_only=True)
   )
 
   def __post_init__(self):
@@ -3442,6 +3548,40 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         vertical=self.nondim_levels,
     )
     self.nondim_coords = nondim_coords
+    if self.spatial_levels is None:
+      self.nondim_spatial_levels = None
+    else:
+      if self.spatial_levels.layers != self.nondim_levels.layers:
+        raise ValueError(
+            '`spatial_levels` and `coords.vertical` must have the same number '
+            f'of layers, got {self.spatial_levels.layers} and '
+            f'{self.nondim_levels.layers}.'
+        )
+      self.nondim_spatial_levels = self.spatial_levels.scale_pressure(
+          self.physics_specs.nondimensionalize(1.0 * self.hpa_quantity)
+      )
+
+  @property
+  def _nodal_levels(self) -> HybridLevels:
+    """Nondimensional levels on which the state is defined.
+
+    To be used wherever terms are evaluated at the actual surface pressure, as
+    opposed to `nondim_levels`, which defines the implicit linearization.
+    """
+    if self.nondim_spatial_levels is None:
+      return self.nondim_levels
+    return self.nondim_spatial_levels
+
+  @property
+  def _reference_sigma_thickness(self) -> np.ndarray:
+    """Reference layer thickness as a fraction of reference surface pressure."""
+    levels = self.nondim_levels
+    return levels.pressure_thickness / self.p_s_ref + levels.sigma_thickness
+
+  def _diagnostic_state(self, state: State) -> DiagnosticStateHybrid:
+    return compute_diagnostic_state_hybrid(
+        state, self.nondim_coords, self.nondim_spatial_levels
+    )
 
   @property
   def p_s_ref(self) -> float:
@@ -3536,10 +3676,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       # p_s_ref. We must add the residual (full - linear) for the reference
       # temperature to the explicit tendencies to correctly capture PGF over
       # topography.
+      if vertical_coeffs is None:
+        vertical_coeffs = _get_vertical_discretization_coeffs(
+            self._nodal_levels, nodal_surface_pressure
+        )
       pgf_coeff = _get_pgf_lps_coefficient(
           aux_state.temperature_variation + self.T_ref,
           nodal_surface_pressure,
-          self.nondim_levels,
+          self._nodal_levels,
           self.physics_specs.R,
           vertical_coeffs=vertical_coeffs,
       )
@@ -3560,6 +3704,17 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       grad_log_ps_u, grad_log_ps_v = aux_state.cos_lat_grad_log_sp
       pgf_u = pgf_coeff * grad_log_ps_u
       pgf_v = pgf_coeff * grad_log_ps_v
+      if aux_state.cos_lat_grad_level_pressure is not None:
+        grad_log_p_u, grad_log_p_v = _level_slope_grad_log_pressure(
+            aux_state.cos_lat_grad_level_pressure, vertical_coeffs, delta_p
+        )
+        rt = (
+            self.physics_specs.R
+            * (aux_state.temperature_variation + self.T_ref)
+            * self._virtual_temperature_adjustment(aux_state)
+        )
+        pgf_u += rt * grad_log_p_u
+        pgf_v += rt * grad_log_p_v
     else:
       pgf_u = 0
       pgf_v = 0
@@ -3642,14 +3797,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     Returns:
       The nodal temperature tendency.
     """
-    levels = self.nondim_levels
+    levels = self._nodal_levels
     if vertical_coeffs is not None:
       alpha, log_p_ratio = vertical_coeffs
     else:
       alpha, log_p_ratio = _get_vertical_discretization_coeffs(
           levels, nodal_surface_pressure
       )
-    b_boundaries = levels.b_boundaries[:, np.newaxis, np.newaxis]
+    b_boundaries = hybrid_coordinates.column_coefficients(levels.b_boundaries)
     db = jax_numpy_utils.diff(b_boundaries, axis=0)
     dp = aux_state.layer_pressure_thickness
     # The discrete v·∇ln p uses the same weights as the pressure-gradient
@@ -3666,6 +3821,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         * vertical_weight
         / dp
     )
+    if aux_state.cos_lat_grad_level_pressure is not None:
+      grad_log_p_u, grad_log_p_v = _level_slope_grad_log_pressure(
+          aux_state.cos_lat_grad_level_pressure, (alpha, log_p_ratio), dp
+      )
+      u, v = aux_state.cos_lat_u
+      v_dot_grad_ln_p += self.coords.horizontal.sec2_lat * (
+          u * grad_log_p_u + v * grad_log_p_v
+      )
     mass_divergence = aux_state.mass_divergence
     cumulative = jax_numpy_utils.cumsum(
         mass_divergence, axis=0, sharding=self.coords.dycore_sharding
@@ -3733,16 +3896,21 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     (which semi-Lagrangian solvers replace with 2-D transport by the
     ΔB-weighted mean wind, exact since ∇ln pₛ is level-independent and
     ΣΔB = 1), and a non-advective linearization residual from treating the
-    ΔA divergence term implicitly at the reference surface pressure.
+    ΔA divergence term implicitly at the reference surface pressure. On
+    horizontally varying levels, the latter also includes the difference from
+    the reference levels and the advection of the coefficients,
+    `-Σ v·(∇ΔA + pₛ ∇ΔB) / pₛ`.
     """
-    levels = self.nondim_levels
+    levels = self._nodal_levels
     # Explicit tendency = Total tendency - Implicit tendency.
     # Total d(ln ps)/dt = - Σ [ (ΔA/ps + ΔB)div + ΔB*udg ]
     # Implicit d(ln ps)/dt = - Σ [ (ΔA/ps_ref + ΔB)div ]
     # The explicit part is the difference.
-    delta_a = levels.pressure_thickness[:, np.newaxis, np.newaxis]
-    delta_b = levels.sigma_thickness[:, np.newaxis, np.newaxis]
-    if include_linearization_residual:
+    delta_a = hybrid_coordinates.column_coefficients(levels.pressure_thickness)
+    delta_b = hybrid_coordinates.column_coefficients(levels.sigma_thickness)
+    if not include_linearization_residual:
+      div_a_term = 0
+    elif self.nondim_spatial_levels is None:
       # Linearization error from the divergence term is treated explicitly
       div_a_term = jnp.sum(
           aux_state.divergence
@@ -3751,7 +3919,20 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
           axis=0,
       )
     else:
-      div_a_term = 0
+      effective_thickness = delta_a / nodal_surface_pressure + delta_b
+      reference_thickness = hybrid_coordinates.column_coefficients(
+          self._reference_sigma_thickness
+      )
+      slope_term = _level_slope_mass_divergence(
+          aux_state.cos_lat_u,
+          aux_state.cos_lat_grad_level_pressure,  # pyrefly: ignore[bad-argument-type]
+          self.coords.horizontal,
+      )
+      div_a_term = jnp.sum(
+          aux_state.divergence * (effective_thickness - reference_thickness)
+          + slope_term / nodal_surface_pressure,
+          axis=0,
+      )
     if include_advection:
       # Advective term is fully explicit.
       udg_b_term = jnp.sum(aux_state.u_dot_grad_log_sp * delta_b, axis=0)
@@ -3762,10 +3943,10 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
   @jax.named_call
   def explicit_terms(self, state: State) -> State:
     """Computes explicit tendencies of the primitive equations."""
-    aux_state = compute_diagnostic_state_hybrid(state, self.nondim_coords)
+    aux_state = self._diagnostic_state(state)
     nodal_surface_pressure = aux_state.surface_pressure
     vertical_coeffs = _get_vertical_discretization_coeffs(
-        self.nondim_levels, nodal_surface_pressure
+        self._nodal_levels, nodal_surface_pressure
     )
 
     vorticity_dot, divergence_dot = self.curl_and_div_tendencies(
@@ -3785,7 +3966,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     adjustment = self._virtual_temperature_adjustment(aux_state)
     geopotential_diff_full = get_geopotential_diff_hybrid(
         temperature * adjustment,
-        self.nondim_levels,
+        self._nodal_levels,
         self.physics_specs.R,
         nodal_surface_pressure,
         method='sparse',
@@ -3893,7 +4074,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     Returns:
       A `State` of advective explicit tendencies.
     """
-    aux_state = compute_diagnostic_state_hybrid(state, self.nondim_coords)
+    aux_state = self._diagnostic_state(state)
     nodal_surface_pressure = aux_state.surface_pressure
     vorticity_dot, divergence_dot = self.curl_and_div_tendencies(
         aux_state,
@@ -3977,10 +4158,10 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       A `State` of non-advective explicit tendencies.
     """
     if aux_state is None:
-      aux_state = compute_diagnostic_state_hybrid(state, self.nondim_coords)
+      aux_state = self._diagnostic_state(state)
     nodal_surface_pressure = aux_state.surface_pressure
     vertical_coeffs = _get_vertical_discretization_coeffs(
-        self.nondim_levels, nodal_surface_pressure
+        self._nodal_levels, nodal_surface_pressure
     )
     vorticity_dot, divergence_dot = self.curl_and_div_tendencies(
         aux_state,
@@ -3995,7 +4176,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     adjustment = self._virtual_temperature_adjustment(aux_state)
     geopotential_diff_full = get_geopotential_diff_hybrid(
         temperature * adjustment,
-        self.nondim_levels,
+        self._nodal_levels,
         self.physics_specs.R,
         nodal_surface_pressure,
         method='sparse',
@@ -4093,11 +4274,11 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       transports `log_surface_pressure`.
     """
     if aux_state is None:
-      aux_state = compute_diagnostic_state_hybrid(state, self.nondim_coords)
+      aux_state = self._diagnostic_state(state)
     cos_lat = self.coords.horizontal.cos_lat
     u = aux_state.cos_lat_u[0] / cos_lat
     v = aux_state.cos_lat_u[1] / cos_lat
-    levels = self.nondim_levels
+    levels = self._nodal_levels
     pressure_centers = levels.pressure_centers(aux_state.surface_pressure)
     node_centers = self._reference_vertical_nodes.centers
     delta_nodes = np.diff(node_centers)[:, np.newaxis, np.newaxis]
@@ -4109,8 +4290,8 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     # ΔB weights sum to one, so this is the mean wind whose product with
     # ∇ln pₛ reproduces the ΔB-weighted advection term exactly.
     delta_b = levels.sigma_thickness
-    u_mean = einsum('h,hml->ml', delta_b, u)[jnp.newaxis, ...]
-    v_mean = einsum('h,hml->ml', delta_b, v)[jnp.newaxis, ...]
+    u_mean = _column_average(delta_b, u)
+    v_mean = _column_average(delta_b, v)
     return NodalVelocities(
         u=u,
         v=v,
@@ -4154,12 +4335,8 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         method=method,
         sharding=self.coords.dycore_sharding,
     )
-    levels = self.nondim_levels
-    effective_sigma_thickness = (
-        levels.pressure_thickness / self.p_s_ref + levels.sigma_thickness
-    )
     log_surface_pressure_implicit = -_vertical_matvec(
-        effective_sigma_thickness[np.newaxis], state.divergence
+        self._reference_sigma_thickness[np.newaxis], state.divergence
     )
     tracers_implicit = jax.tree_util.tree_map(jnp.zeros_like, state.tracers)
     return State(
@@ -4296,6 +4473,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
   - log surface pressure is transported along horizontal trajectories of
     the ΔB-weighted mean wind, which reproduces the ΔB-weighted advection
     term exactly (∇ln pₛ is level-independent and ΣΔB = 1);
+  - both also hold with horizontally varying `spatial_levels`: `s` labels
+    levels rather than positions, so its nodes remain fixed, with motion
+    across sloping levels entering through the interface mass flux;
 
   and the non-advective forcing additionally includes the geopotential and
   pressure-gradient linearization residuals and the ΔA residual in the
@@ -4361,7 +4541,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
     return _semi_lagrangian_nonadvective_terms(
         self,
         state,
-        mean_wind_weights=self.nondim_levels.sigma_thickness,
+        mean_wind_weights=self._nodal_levels.sigma_thickness,
         is_hybrid=True,
     )
 
@@ -4372,7 +4552,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
     return _semi_lagrangian_nonadvective_and_velocities(
         self,
         state,
-        mean_wind_weights=self.nondim_levels.sigma_thickness,
+        mean_wind_weights=self._nodal_levels.sigma_thickness,
         is_hybrid=True,
     )
 
