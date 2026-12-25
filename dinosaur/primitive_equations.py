@@ -2907,7 +2907,9 @@ def _get_vertical_discretization_coeffs(
   # resulting `α_1 = 1` convention.
   safe_p_k_minus_half = jnp.maximum(p_k_minus_half, 1e-6 * p_surface)
   safe_p_k_plus_half = jnp.maximum(p_k_plus_half, 1e-6 * p_surface)
-  log_p_interface_ratio = jnp.log(safe_p_k_plus_half / safe_p_k_minus_half)
+  log_p_interface_ratio = jax_numpy_utils.accurate_log(
+      safe_p_k_plus_half / safe_p_k_minus_half
+  )
   alpha_k = 1 - (p_k_minus_half / dp_ref) * log_p_interface_ratio
   return alpha_k, log_p_interface_ratio
 
