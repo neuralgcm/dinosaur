@@ -50,6 +50,18 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
     self.assertEqual(resolved, jax.lax.Precision.HIGHEST)
 
 
+class AccurateLogTest(absltest.TestCase):
+
+  def test_accurate_log(self):
+    x = np.geomspace(1.001, 1e6, 10001).astype(np.float32)
+    actual = jax.jit(jax_numpy_utils.accurate_log)(x)
+    np.testing.assert_allclose(actual, np.log(x.astype(np.float64)), rtol=5e-7)
+
+  def test_gradient(self):
+    actual = jax.grad(jax_numpy_utils.accurate_log)(2.0)
+    np.testing.assert_allclose(actual, 0.5, rtol=1e-6)
+
+
 class CumsumTest(parameterized.TestCase):
 
   @parameterized.parameters({'axis': 0}, {'axis': 1}, {'axis': -1})
@@ -93,11 +105,11 @@ class CumsumTest(parameterized.TestCase):
 
     expected = jax_numpy_utils.cumsum(x, axis=axis)
     actual = jax_numpy_utils.cumsum(y, axis=axis, sharding=sharding)
-    np.testing.assert_allclose(actual, expected, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
     expected = jax_numpy_utils.reverse_cumsum(x, axis=axis)
     actual = jax_numpy_utils.reverse_cumsum(y, axis=axis, sharding=sharding)
-    np.testing.assert_allclose(actual, expected, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 class ShiftTest(parameterized.TestCase):

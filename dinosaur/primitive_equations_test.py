@@ -1199,7 +1199,8 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
       )
       finals[smoothed] = step(state0)
     jax.tree.map(
-        lambda x, y: np.testing.assert_allclose(x, y, atol=1e-6),
+        # separately compiled programs differ by float32 rounding, more on GPU.
+        lambda x, y: np.testing.assert_allclose(x, y, atol=5e-5),
         finals[True],
         finals[False],
     )
@@ -2467,6 +2468,8 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
 
     for method, backend in (('gather', 'cpu'), ('matmul', 'tpu')):
       with self.subTest(method=method, backend=backend):
+        if backend == 'tpu' and jax.default_backend() == 'gpu':
+          self.skipTest('some GPUs lack the dot algorithms used on TPU')
         eq = dataclasses.replace(base_eq, interpolation_method=method)
         with mock.patch.object(jax, 'default_backend', return_value=backend):
           jax.clear_caches()

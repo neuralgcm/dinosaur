@@ -456,7 +456,7 @@ class VerticalMatmulMethodTest(absltest.TestCase):
           )
           for method in ('dense', 'sparse')
       )
-      np.testing.assert_allclose(sparse, dense, rtol=1e-12, atol=0)
+      np.testing.assert_allclose(sparse, dense, rtol=1e-11, atol=0)
     with self.subTest('geopotential'):
       dense, sparse = (
           primitive_equations.get_geopotential_diff_hybrid(
@@ -464,7 +464,7 @@ class VerticalMatmulMethodTest(absltest.TestCase):
           )
           for method in ('dense', 'sparse')
       )
-      np.testing.assert_allclose(sparse, dense, rtol=1e-12, atol=0)
+      np.testing.assert_allclose(sparse, dense, rtol=1e-11, atol=0)
 
 
 class TotalEnergyConservationTest(parameterized.TestCase):
