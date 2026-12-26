@@ -75,10 +75,13 @@ import tree_math
 Array = typing.Array
 InterpolationMethod = Literal['gather', 'matmul', 'pallas']
 
-# Default limit, in grid cells, on the displacement of a departure point from
-# its arrival point in latitude and in the vertical (`max_lat_shift` and
-# `max_vertical_shift`; see `interpolate_3d`).
-DEFAULT_MAX_SHIFT = 6
+# Default limits, in grid cells, on the displacement of a departure point from
+# its arrival point in latitude and in the vertical (see `interpolate_3d`). On
+# ERA5 winds, 30 minutes are less than 1 latitude cell at TL127 and 2 at TL255,
+# but up to 12 levels at a few points with 32 levels. There is no limit in
+# longitude, where cells get small: next to the poles, displacements reach 40.
+DEFAULT_MAX_LAT_SHIFT = 3
+DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
 
@@ -265,7 +268,7 @@ def _interpolate_2d_multi(
     order: str = 'cubic',
     limiter: str | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates [C, nx, ny] or [C, levels, nx, ny] at shared points."""
   lagrange_interpolation.validate_limiter(limiter)
@@ -437,7 +440,7 @@ class GridInterpolator:
       default=None, kw_only=True
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=DEFAULT_MAX_SHIFT, kw_only=True
+      default=DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
@@ -494,7 +497,7 @@ def _interpolate_horizontal_dispatched(
     order: str,
     limiter: str | None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   return _interpolate_2d_multi(
       field[jnp.newaxis, ...],
@@ -533,8 +536,8 @@ def interpolate_3d(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates a 3-D (or multi-channel 3-D) field at (lon, sin_lat, sigma).
 
@@ -726,8 +729,8 @@ def _interpolate_3d_mixed(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray | None]:
   """Interpolates a stack of fields of which only some channels are limited.
 
@@ -954,7 +957,7 @@ def horizontal_departure_points(
     iterations: int = 2,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> DeparturePoints:
   """Solves for departure points of horizontal-only trajectories.
 
@@ -1062,8 +1065,8 @@ def departure_points_3d(
     vertical_nodes: VerticalNodes | None = None,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> DeparturePoints:
   """Solves for 3-D departure points of trajectories arriving at layer centers.
 
@@ -1304,7 +1307,7 @@ def transport_scalar(
     *,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Remaps scalar field(s) to arrival points along 3-D trajectories.
 
@@ -1414,7 +1417,7 @@ def transport_wind(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Remaps horizontal winds to arrival points along 3-D trajectories.
 
@@ -1514,7 +1517,7 @@ def transport_wind_and_scalars(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> TransportedWindAndScalars:
   """Remaps winds and scalars along the same 3-D trajectories in one pass.
 

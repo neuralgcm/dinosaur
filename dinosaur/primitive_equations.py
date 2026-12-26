@@ -2666,10 +2666,10 @@ class SemiLagrangianPrimitiveEquations(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
   max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_VERTICAL_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
@@ -4326,10 +4326,10 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
   max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_VERTICAL_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
