@@ -179,12 +179,13 @@ class PrimitiveDeparturePoints:
     horizontal: 2-D departure points of the vertically averaged wind, for
       `log_surface_pressure` (which is independent of the vertical
       coordinate, making horizontal-only trajectories exact for it).
-    shifts: limits on the displacements, in cells, for the time step.
+    shifts: limits on the displacements in cells for the time step, if the
+      equation has 'auto' limits.
   """
 
   full: semi_lagrangian.DeparturePoints
   horizontal: semi_lagrangian.DeparturePoints
-  shifts: semi_lagrangian.WindowShifts = semi_lagrangian.WindowShifts()
+  shifts: semi_lagrangian.WindowShifts | None = None
 
 
 @tree_math.struct
@@ -2060,30 +2061,64 @@ def _semi_lagrangian_nonadvective_and_velocities(
   return tendency, base.nodal_velocities(equation, modal_only, aux_state)
 
 
-def _window_shifts(
+def _auto_window_shifts(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
     dt: float,
     vertical_nodes: semi_lagrangian.VerticalNodes,
+) -> semi_lagrangian.WindowShifts | None:
+  """Limits from physical speeds, or None if the equation sets both in cells."""
+  if 'auto' not in (equation.max_lat_shift, equation.max_vertical_shift):
+    return None
+  if isinstance(dt, jax.core.Tracer):
+    raise ValueError(
+        "max_lat_shift='auto' and max_vertical_shift='auto' need a time step "
+        'that is known when tracing; set the limits in cells instead'
+    )
+  specs = equation.physics_specs
+  return semi_lagrangian.window_shifts(
+      equation.coords.horizontal,
+      vertical_nodes.centers,
+      float(dt),
+      specs.nondimensionalize(equation.max_meridional_wind),
+      specs.nondimensionalize(equation.max_pressure_velocity)
+      / specs.nondimensionalize(1000 * scales.units.hPa),
+  )
+
+
+def _window_shifts(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+    auto: semi_lagrangian.WindowShifts | None,
 ) -> semi_lagrangian.WindowShifts:
-  """Limits on displacements in cells, from speeds where they are 'auto'."""
+  """The equation's limits in cells, with those that are 'auto' filled in."""
   lat, vertical = equation.max_lat_shift, equation.max_vertical_shift
-  if 'auto' in (lat, vertical):
-    if isinstance(dt, jax.core.Tracer):
-      auto = semi_lagrangian.WindowShifts()  # The time step isn't known.
-    else:
-      specs = equation.physics_specs
-      auto = semi_lagrangian.window_shifts(
-          equation.coords.horizontal,
-          vertical_nodes.centers,
-          float(dt),
-          specs.nondimensionalize(equation.max_meridional_wind),
-          specs.nondimensionalize(equation.max_pressure_velocity)
-          / specs.nondimensionalize(1000 * scales.units.hPa),
-      )
-    lat = auto.lat if lat == 'auto' else lat
-    vertical = auto.vertical if vertical == 'auto' else vertical
-  return semi_lagrangian.WindowShifts(lat, vertical)
+  if 'auto' in (lat, vertical) and auto is None:
+    raise ValueError(
+        "departure points need `shifts` if the equation's limits are 'auto'"
+    )
+  return semi_lagrangian.WindowShifts(
+      lat=auto.lat if lat == 'auto' else lat,
+      vertical=auto.vertical if vertical == 'auto' else vertical,
+  )
+
+
+def _validate_limits(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> None:
+  for name in ('max_lat_shift', 'max_vertical_shift'):
+    if getattr(equation, name) != 'auto':
+      semi_lagrangian.validate_window_shift(name, getattr(equation, name))
+  for name, unit in [
+      ('max_meridional_wind', 'm/s'),
+      ('max_pressure_velocity', 'Pa/s'),
+  ]:
+    speed = getattr(equation, name)
+    if not (isinstance(speed, Quantity) and speed.is_compatible_with(unit)):
+      raise ValueError(f'{name} must be a quantity in units like {unit}: {speed}')
+    if not speed.magnitude > 0:
+      raise ValueError(f'{name} must be positive: {speed}')
 
 
 def _semi_lagrangian_departure_points(
@@ -2096,7 +2131,8 @@ def _semi_lagrangian_departure_points(
 ) -> PrimitiveDeparturePoints:
   """Solves 3-D departure points, plus 2-D ones for `ln(pₛ)`."""
   no_guess = initial_guess is None
-  shifts = _window_shifts(equation, dt, vertical_nodes)
+  auto_shifts = _auto_window_shifts(equation, dt, vertical_nodes)
+  shifts = _window_shifts(equation, auto_shifts)
   return PrimitiveDeparturePoints(
       full=semi_lagrangian.departure_points_3d(
           velocities.u,
@@ -2121,7 +2157,7 @@ def _semi_lagrangian_departure_points(
           method=equation.interpolation_method,
           max_lat_shift=shifts.lat,
       ),
-      shifts=shifts,
+      shifts=auto_shifts,
   )
 
 
@@ -2161,7 +2197,7 @@ def semi_lagrangian_clamped_fractions(
       departure.full,
       equation.coords.horizontal,
       nodes.centers,
-      _window_shifts(equation, dt, nodes),
+      _window_shifts(equation, _auto_window_shifts(equation, dt, nodes)),
       equation.interpolation_order,
   )
 
@@ -2271,7 +2307,7 @@ def _transport_winds_temperature_and_tracers(
   grid = equation.coords.horizontal
   options = dict(
       vertical_order=equation.vertical_interpolation_order,
-      max_vertical_shift=departure.shifts.vertical,
+      max_vertical_shift=_window_shifts(equation, departure.shifts).vertical,
   )
   wind_options = dict(
       planetary_rotation_rate=equation._planetary_rotation_rate, **options
@@ -2283,7 +2319,7 @@ def _transport_winds_temperature_and_tracers(
         order,
         'quasi_monotone' if limited else None,
         method=equation.interpolation_method,
-        max_lat_shift=departure.shifts.lat,
+        max_lat_shift=_window_shifts(equation, departure.shifts).lat,
     )
 
   low_order_start = len(tracers) - num_low_order
@@ -2365,7 +2401,7 @@ def _transport_winds_temperature_and_tracers(
         vertical_nodes,
         interpolator(limited=False, order='linear'),
         vertical_order='linear',
-        max_vertical_shift=departure.shifts.vertical,
+        max_vertical_shift=_window_shifts(equation, departure.shifts).vertical,
     )
   return u, v, temperature_variation, transported_tracers, low_order_tracers
 
@@ -2383,7 +2419,7 @@ def _transport_log_surface_pressure(
       equation.interpolation_order,
       'quasi_monotone' if equation.monotone_dynamics else None,
       method=equation.interpolation_method,
-      max_lat_shift=departure.shifts.lat,
+      max_lat_shift=_window_shifts(equation, departure.shifts).lat,
   )
   log_sp_nodal = grid.to_nodal(log_surface_pressure)
   if equation.terrain_smoothed_log_sp:
@@ -2762,9 +2798,7 @@ class SemiLagrangianPrimitiveEquations(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    for name in ('max_lat_shift', 'max_vertical_shift'):
-      if getattr(self, name) != 'auto':
-        semi_lagrangian.validate_window_shift(name, getattr(self, name))
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
@@ -4427,9 +4461,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    for name in ('max_lat_shift', 'max_vertical_shift'):
-      if getattr(self, name) != 'auto':
-        semi_lagrangian.validate_window_shift(name, getattr(self, name))
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:

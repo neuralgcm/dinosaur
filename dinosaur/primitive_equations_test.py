@@ -2103,49 +2103,139 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     reconstructed = jax.tree.map(lambda x, y: x + y, advective, nonadvective)
     assert_states_close(full, reconstructed, rtol=1e-4, atol=1e-6)
 
-  def test_displacement_limits_follow_time_step(self):
-    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+  def _uniform_flow(self, equation, wind, pressure_velocity, boundaries):
+    """Wind and, away from the top and bottom, vertical velocity as given."""
+    specs, coords = equation.physics_specs, equation.coords
+    layers = coords.vertical.layers
+    shape = (layers,) + coords.horizontal.nodal_shape
+    v = specs.nondimensionalize(wind * s_units.m / s_units.s)
+    rate = specs.nondimensionalize(pressure_velocity * 1e-5 / s_units.s)
+    profile = np.minimum(1, np.minimum(boundaries / 0.3, (1 - boundaries) / 0.1))
+    sigma_dot = jnp.asarray(
+        rate * np.broadcast_to(profile, shape[1:] + (layers + 1,)).T, jnp.float32
+    ).swapaxes(1, 2)
+    v = jnp.full(shape, v, jnp.float32)
+    return primitive_equations.NodalVelocities(
+        u=jnp.zeros_like(v),
+        v=v,
+        sigma_dot=sigma_dot,
+        u_mean=jnp.zeros_like(v[:1]),
+        v_mean=v[:1],
+    )
+
+  def test_automatic_limits_allow_for_the_given_speeds(self):
+    hybrid = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
         32, p_top=10.0
     )
-    physics_specs = units.SimUnits.from_si()
-    minutes = functools.partial(self._nondim_minutes, physics_specs)
-    centers = np.asarray(levels.a_centers) / 1000 + levels.b_centers
-    rate = physics_specs.nondimensionalize(5e-5 / s_units.s)
-    wind = physics_specs.nondimensionalize(150 * s_units.m / s_units.s)
-    for grid, dt, expected in [
-        (spherical_harmonic.Grid.TL63(), 30, (1, 4)),
-        (spherical_harmonic.Grid.TL127(), 30, (2, 4)),
-        (spherical_harmonic.Grid.TL255(), 15, (2, 2)),
-        (spherical_harmonic.Grid.TL255(), 30, (4, 4)),
-    ]:
-      with self.subTest(grid=grid.latitude_nodes, dt=dt):
-        shifts = semi_lagrangian.window_shifts(
-            grid, centers, minutes(dt), wind, rate
-        )
-        self.assertEqual((shifts.lat, shifts.vertical), expected)
+    equation, _, ref_temps, orography = self._hybrid_setup(
+        hybrid,
+        max_meridional_wind=100 * s_units.m / s_units.s,
+        max_pressure_velocity=4 * s_units.Pa / s_units.s,
+    )
+    specs, grid = equation.physics_specs, equation.coords.horizontal
+    dt = self._nondim_minutes(specs, 180)
+    nodes = equation._reference_vertical_nodes
+    # 100 m/s for 3 h are 1080 km, and rows are 5.5 degrees or 616 km apart.
+    # 4 Pa/s for 3 h are 432 hPa.
+    shifts = equation.departure_points(
+        self._uniform_flow(equation, 100, 4, nodes.boundaries), dt
+    ).shifts
+    self.assertEqual(shifts.lat, 2)
+    pressure = 1000 * nodes.centers
+    crossed = max(
+        ((pressure < p) & (pressure > p - 432)).sum()
+        for p in pressure[(pressure > 300) & (pressure < 900)]
+    )
+    self.assertBetween(shifts.vertical, crossed, crossed + 2)
 
-  def test_automatic_displacement_limits(self):
+    sigma_equation = primitive_equations.SemiLagrangianPrimitiveEquations(
+        np.full(10, 288.0) * specs.nondimensionalize(1 * s_units.degK),
+        orography,
+        coordinate_systems.CoordinateSystem(
+            grid, sigma_coordinates.SigmaCoordinates.equidistant(10)
+        ),
+        specs,
+        max_meridional_wind=100 * s_units.m / s_units.s,
+        max_pressure_velocity=4 * s_units.Pa / s_units.s,
+    )
+    for sign in (1, -1):
+      shifts = sigma_equation.departure_points(
+          self._uniform_flow(sigma_equation, 100, 4, np.linspace(0, 1, 11)),
+          sign * dt,
+      ).shifts
+      # 0.432 in units of layers with a thickness of 0.1, rounded up.
+      self.assertEqual((shifts.lat, shifts.vertical), (2, 5))
+
+  def test_automatic_limits_are_those_of_the_time_step(self):
     levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
         8, p_top=10.0
     )
     equation, state, _, _ = self._hybrid_setup(levels)
     dt = self._nondim_minutes(equation.physics_specs, 240)
     velocities = equation.nodal_velocities(state)
-    shifts = equation.departure_points(velocities, dt).shifts
+    departure = equation.departure_points(velocities, dt)
     explicit = dataclasses.replace(
         equation,
-        max_lat_shift=shifts.lat,
-        max_vertical_shift=shifts.vertical,
+        max_lat_shift=departure.shifts.lat,
+        max_vertical_shift=departure.shifts.vertical,
     )
-    self.assertGreater(shifts.lat, 1)
+    self.assertIsNone(explicit.departure_points(velocities, dt).shifts)
     auto_step, explicit_step = (
         jax.jit(time_integration.semi_lagrangian_crank_nicolson_rk2(eq, dt))
         for eq in (equation, explicit)
     )
     assert_states_close(auto_step(state), explicit_step(state), rtol=0, atol=0)
+    # Limits in cells come from the equation, whatever the departure points.
+    mixed = dataclasses.replace(equation, max_vertical_shift=None)
+    shifts = primitive_equations._window_shifts(mixed, departure.shifts)
+    self.assertEqual(shifts.lat, departure.shifts.lat)
+    self.assertIsNone(shifts.vertical)
+    with self.assertRaisesRegex(ValueError, 'known when tracing'):
+      jax.jit(lambda dt: equation.departure_points(velocities, dt))(dt)
 
-    clamped = primitive_equations.semi_lagrangian_clamped_fractions
-    self.assertEqual(clamped(equation, state, dt)['lat'], 0)
+  def test_clamped_fractions(self):
+    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        8, p_top=10.0
+    )
+    equation, state, _, _ = self._hybrid_setup(levels)
+    dt = self._nondim_minutes(equation.physics_specs, 360)
+    for wind, omega, is_clamped in [(100, 5, False), (250, 25, True)]:
+      with self.subTest(wind=wind):
+        limited = dataclasses.replace(
+            equation,
+            max_meridional_wind=100 * s_units.m / s_units.s,
+            max_pressure_velocity=5 * s_units.Pa / s_units.s,
+        )
+        flow = self._uniform_flow(
+            equation,
+            wind,
+            omega,
+            equation._reference_vertical_nodes.boundaries,
+        )
+        with mock.patch.object(
+            type(equation), 'nodal_velocities', return_value=flow
+        ):
+          fractions = (
+              primitive_equations.semi_lagrangian_clamped_fractions(
+                  limited, state, dt
+              )
+          )
+        self.assertEqual(float(fractions['lat']) > 0, is_clamped)
+        self.assertEqual(float(fractions['vertical']) > 0, is_clamped)
+
+  def test_limits_validate_units(self):
+    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        8, p_top=10.0
+    )
+    equation, _, _, _ = self._hybrid_setup(levels)
+    for kwargs in [
+        dict(max_pressure_velocity=5 * s_units.m / s_units.s),
+        dict(max_meridional_wind=150.0),
+        dict(max_meridional_wind=-1 * s_units.m / s_units.s),
+    ]:
+      with self.subTest(kwargs=str(kwargs)):
+        with self.assertRaisesRegex(ValueError, 'must be'):
+          dataclasses.replace(equation, **kwargs)
 
   def test_moist_reduces_to_dry_on_hybrid_levels(self):
     """With q = 0, the moist hybrid SL class matches the dry one."""

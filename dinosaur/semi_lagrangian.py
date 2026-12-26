@@ -87,10 +87,10 @@ DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
 # Default speeds that primitive equations convert to such limits, given the time
-# step and the grid (see `window_shifts`). In forecasts from ERA5 winds, only
-# gravity waves of the first few hours exceed the vertical velocity.
+# step and the grid (see `window_shifts`). In forecasts from ERA5 at 2.8 degrees,
+# vertical velocities reach 10 Pa/s in the first hours, and 1 to 3 Pa/s later.
 DEFAULT_MAX_MERIDIONAL_WIND = 150 * units.meter / units.second
-DEFAULT_MAX_PRESSURE_VELOCITY = 5 * units.pascal / units.second
+DEFAULT_MAX_PRESSURE_VELOCITY = 10 * units.pascal / units.second
 
 
 #  =============================================================================
@@ -259,13 +259,14 @@ def window_shifts(
   Args:
     grid: horizontal grid.
     centers: increasing σ coordinates of the layer centers.
-    dt: time step.
+    dt: time step, of either sign.
     max_meridional_wind: speed in latitude, in units of `grid.radius` per time.
     max_sigma_velocity: largest dσ/dt.
 
   Returns:
     The limits, at least one cell each.
   """
+  dt = abs(dt)
   spacing = np.diff(np.asarray(grid.latitudes)).min()
   lat = math.ceil(max_meridional_wind * dt / grid.radius / spacing - 1e-6)
   centers = np.asarray(centers, dtype=np.float64)
