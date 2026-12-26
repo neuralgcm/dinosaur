@@ -228,14 +228,31 @@ def _round_up(x: int, multiple: int) -> int:
   return -(-x // multiple) * multiple
 
 
-def _pin_layout(x: jax.Array) -> jax.Array:
-  """Asks XLA to store `x`, and its cotangent, with the last axis contiguous.
+def _pin_layout(x: jax.Array, contiguous_axis: int = -1) -> jax.Array:
+  """Asks XLA to store `x`, and its cotangent, with one axis contiguous.
 
   Left to itself, XLA often picks layouts that make the next transpose several
   times slower.
   """
-  layout = jax_layout.Layout(tuple(range(x.ndim)))
-  return jax_layout.with_layout_constraint(x, layout)
+  axes = list(range(1, x.ndim + 1))
+  axes.append(axes.pop(contiguous_axis))
+  layout = jax_layout.Layout((0, *axes))
+  # Arrays that a jitted function returns right after `with_layout_constraint`
+  # are read incorrectly by the next one (at least in JAX 0.11.2 and 0.12.2). The
+  # extra axis, which costs nothing, makes sure that neither the result nor its
+  # cotangent is such an array.
+  x = lax.expand_dims(x, [0])
+  return lax.squeeze(jax_layout.with_layout_constraint(x, layout), [0])
+
+
+def _pin_nodal_layout(x: jax.Array) -> jax.Array:
+  """Pins an array [..., longitude, latitude], with longitudes contiguous.
+
+  The layouts inside the kernel's wrapper spread to the code around it if they
+  are not stopped. With levels contiguous, which TPUs pad to multiples of 128,
+  arrays leave the on-chip memory and a time step takes 1.7 times as long.
+  """
+  return _pin_layout(x, contiguous_axis=-2)
 
 
 def _pad_edge(x: jax.Array, axis: int, count: int) -> jax.Array:
@@ -2679,8 +2696,10 @@ def _interpolate(
           else effective_shift(max_vertical_shift)
       ),
   )
+  queries = [lon, sin_lat, sigma]
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   if mesh is None:
+    queries = [_pin_nodal_layout(q) for q in queries]
     segments = _segments(
         grid, kwargs['lat_shift'], _max_lon_shift(kwargs['lat_shift'])
     )
@@ -2693,13 +2712,14 @@ def _interpolate(
     sources = [
         dataclasses.replace(
             s,
-            values=lagrange_interpolation.extend_with_pole_halo(s.values, grid),
+            values=lagrange_interpolation.extend_with_pole_halo(
+                _pin_nodal_layout(s.values), grid
+            ),
         )
         for s in sources
     ]
-    return _interpolate_slabs(
-        sources, grid, lon, sin_lat, sigma, block, **kwargs
-    )
+    results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
+    return [_pin_nodal_layout(x) for x in results]
 
   z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
   if max_vertical_shift is None and lon.shape[0] == 1:
@@ -2715,7 +2735,10 @@ def _interpolate(
           for s, x, (nodes, reference) in zip(sources, values, constants)
       ]
 
-    return _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+    values = [_pin_nodal_layout(x) for x in values]
+    queries = [_pin_nodal_layout(q) for q in queries]
+    results = _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+    return [_pin_nodal_layout(x) for x in results]
 
   return jax.shard_map(
       function,
@@ -2732,7 +2755,7 @@ def _interpolate(
       # are sharded along all axes of the mesh, and so are its inputs except
       # for the constants, which are not differentiated.
       check_vma=False,
-  )([s.values for s in sources], [lon, sin_lat, sigma], constants)
+  )([s.values for s in sources], queries, constants)
 
 
 def _is_supported(
