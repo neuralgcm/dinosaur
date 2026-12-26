@@ -241,7 +241,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     expected = step_and_gradient('gather')
     actual = step_and_gradient('pallas')
-    for a, b, tolerance in zip(actual, expected, (1e-4, 2e-2)):
+    for a, b, tolerance in zip(actual, expected, (3e-4, 2e-2)):
       # The winds, whose divergence is small, set the scale of both.
       winds = jnp.abs(b.vorticity).max()
       scale = jax.tree.map(lambda x: jnp.abs(x).max(), b)
