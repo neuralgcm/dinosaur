@@ -173,6 +173,12 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     actual = interpolate(fields, grid, queries, 'pallas')
     np.testing.assert_allclose(actual, expected, atol=30 * _TOLERANCE)
 
+  def test_divide_column(self):
+    for num_p in range(1, 70):
+      column = jnp.arange(512 * num_p, dtype=jnp.int32)
+      actual = semi_lagrangian_pallas._divide_column(column, num_p)
+      np.testing.assert_array_equal(actual, np.arange(512 * num_p) // num_p)
+
   @parameterized.parameters(np.nan, np.inf)
   def test_longitude_that_is_not_finite(self, value):
     grid = _grid(64, 32)

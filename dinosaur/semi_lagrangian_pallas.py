@@ -660,6 +660,19 @@ def _store(ref, register, value):
   ref[pl.ds(register * _SUBLANES, _SUBLANES), :] = value
 
 
+def _divide_column(column: jax.Array, num_p: int) -> jax.Array:
+  """`column // num_p` for `0 <= column < 512 * num_p`.
+
+  Dividing integers is slow on TPU: it took 10% of a time step on a grid with
+  384 longitudes.
+  """
+  if num_p & (num_p - 1) == 0:
+    return column >> int(math.log2(num_p))
+  if num_p > 64:  # The product below may be inexact.
+    return column // num_p
+  return (column * -(-(2**21) // num_p)) >> 21
+
+
 def _shift_lanes(y: jax.Array, shift: int, lanes: int) -> jax.Array:
   """`y[:, (lane + shift) % lanes]` for the first `lanes` lanes."""
   if shift == 0:
@@ -1110,8 +1123,8 @@ def _make_kernels(layout: _KernelLayout):
     """Register and lane shift of column `n`, which may not be in the ring."""
     # This is not negative.
     column = position.column + position.offset + n + num_p * lift.lanes
-    p = column & (num_p - 1) if num_p & (num_p - 1) == 0 else column % num_p
-    shift = (column - p) // num_p
+    shift = _divide_column(column, num_p)
+    p = column - shift * num_p
     return p, jnp.where(shift >= lift.lanes, shift - lift.lanes, shift)
 
   def load_column(ring, base, n, position):
