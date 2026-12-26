@@ -62,6 +62,7 @@ from typing import Literal, NamedTuple
 
 from dinosaur import coordinate_systems
 from dinosaur import lagrange_interpolation
+from dinosaur import scales
 from dinosaur import semi_lagrangian_matmul
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
@@ -74,6 +75,7 @@ import tree_math
 
 Array = typing.Array
 InterpolationMethod = Literal['gather', 'matmul', 'pallas']
+units = scales.units
 
 # Default limits, in grid cells, on the displacement of a departure point from
 # its arrival point in latitude and in the vertical (see `interpolate_3d`). On
@@ -83,6 +85,12 @@ InterpolationMethod = Literal['gather', 'matmul', 'pallas']
 DEFAULT_MAX_LAT_SHIFT = 3
 DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
+
+# Default speeds that primitive equations convert to such limits, given the time
+# step and the grid (see `window_shifts`). In forecasts from ERA5 winds, only
+# gravity waves of the first few hours exceed the vertical velocity.
+DEFAULT_MAX_MERIDIONAL_WIND = 150 * units.meter / units.second
+DEFAULT_MAX_PRESSURE_VELOCITY = 5 * units.pascal / units.second
 
 
 #  =============================================================================
@@ -224,6 +232,78 @@ def validate_window_shift(name: str, max_shift: int | None) -> None:
     raise ValueError(
         f'{name} must be None or a non-negative integer; got {max_shift!r}'
     )
+
+
+@jax.tree_util.register_static
+@dataclasses.dataclass(frozen=True)
+class WindowShifts:
+  """Limits on the displacement of departure points, in cells; None for none."""
+
+  lat: int | None = DEFAULT_MAX_LAT_SHIFT
+  vertical: int | None = DEFAULT_MAX_VERTICAL_SHIFT
+
+
+def window_shifts(
+    grid: spherical_harmonic.Grid,
+    centers: np.ndarray,
+    dt: float,
+    max_meridional_wind: float,
+    max_sigma_velocity: float,
+) -> WindowShifts:
+  """Smallest limits in cells that allow for the given speeds.
+
+  Vertical velocities vanish at the top and bottom of the atmosphere, so
+  `max_sigma_velocity` applies between σ = 0.3 and 0.9 and decreases linearly
+  outside. All arguments must be known when tracing, and nondimensional.
+
+  Args:
+    grid: horizontal grid.
+    centers: increasing σ coordinates of the layer centers.
+    dt: time step.
+    max_meridional_wind: speed in latitude, in units of `grid.radius` per time.
+    max_sigma_velocity: largest dσ/dt.
+
+  Returns:
+    The limits, at least one cell each.
+  """
+  spacing = np.diff(np.asarray(grid.latitudes)).min()
+  lat = math.ceil(max_meridional_wind * dt / grid.radius / spacing - 1e-6)
+  centers = np.asarray(centers, dtype=np.float64)
+  profile = np.minimum(1, np.minimum(centers / 0.3, (1 - centers) / 0.1))
+  reach = max_sigma_velocity * dt * np.maximum(profile, 0)
+  levels = np.arange(centers.size)
+  vertical = 1
+  for sigma in (centers - reach, centers + reach):
+    cell = np.searchsorted(centers, sigma, side='right') - 1
+    cell = np.clip(cell, 0, centers.size - 2)
+    vertical = max(vertical, int(np.abs(cell - levels).max()))
+  return WindowShifts(lat=max(1, lat), vertical=vertical)
+
+
+def clamped_fractions(
+    departure: DeparturePoints,
+    grid: spherical_harmonic.Grid,
+    centers: Array,
+    shifts: WindowShifts,
+    order: str = 'cubic',
+) -> dict[str, jnp.ndarray]:
+  """Fractions of 3-D departure points beyond the limits, by direction."""
+  result = {}
+  if shifts.lat is not None:
+    lo, hi = lagrange_interpolation.lat_clamp_bounds(
+        grid, shifts.lat, order, departure.sin_lat.dtype
+    )
+    lat = jnp.arcsin(jnp.clip(departure.sin_lat, -1, 1))
+    result['lat'] = jnp.mean((lat < lo) | (lat > hi))
+  if shifts.vertical is not None:
+    sigma = departure.sigma
+    lo, hi = lagrange_interpolation.level_clamp_bounds(
+        centers, sigma.shape[0], shifts.vertical, sigma.dtype
+    )
+    lo, hi = (x[:, jnp.newaxis, jnp.newaxis] for x in (lo, hi))
+    # Departure points lie on or between the first and last layer centers.
+    result['vertical'] = jnp.mean((sigma < lo) | (sigma > hi))
+  return result
 
 
 def validate_interpolation_method(method: str | None) -> None:

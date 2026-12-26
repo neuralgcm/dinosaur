@@ -2103,6 +2103,50 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     reconstructed = jax.tree.map(lambda x, y: x + y, advective, nonadvective)
     assert_states_close(full, reconstructed, rtol=1e-4, atol=1e-6)
 
+  def test_displacement_limits_follow_time_step(self):
+    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        32, p_top=10.0
+    )
+    physics_specs = units.SimUnits.from_si()
+    minutes = functools.partial(self._nondim_minutes, physics_specs)
+    centers = np.asarray(levels.a_centers) / 1000 + levels.b_centers
+    rate = physics_specs.nondimensionalize(5e-5 / s_units.s)
+    wind = physics_specs.nondimensionalize(150 * s_units.m / s_units.s)
+    for grid, dt, expected in [
+        (spherical_harmonic.Grid.TL63(), 30, (1, 4)),
+        (spherical_harmonic.Grid.TL127(), 30, (2, 4)),
+        (spherical_harmonic.Grid.TL255(), 15, (2, 2)),
+        (spherical_harmonic.Grid.TL255(), 30, (4, 4)),
+    ]:
+      with self.subTest(grid=grid.latitude_nodes, dt=dt):
+        shifts = semi_lagrangian.window_shifts(
+            grid, centers, minutes(dt), wind, rate
+        )
+        self.assertEqual((shifts.lat, shifts.vertical), expected)
+
+  def test_automatic_displacement_limits(self):
+    levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        8, p_top=10.0
+    )
+    equation, state, _, _ = self._hybrid_setup(levels)
+    dt = self._nondim_minutes(equation.physics_specs, 240)
+    velocities = equation.nodal_velocities(state)
+    shifts = equation.departure_points(velocities, dt).shifts
+    explicit = dataclasses.replace(
+        equation,
+        max_lat_shift=shifts.lat,
+        max_vertical_shift=shifts.vertical,
+    )
+    self.assertGreater(shifts.lat, 1)
+    auto_step, explicit_step = (
+        jax.jit(time_integration.semi_lagrangian_crank_nicolson_rk2(eq, dt))
+        for eq in (equation, explicit)
+    )
+    assert_states_close(auto_step(state), explicit_step(state), rtol=0, atol=0)
+
+    clamped = primitive_equations.semi_lagrangian_clamped_fractions
+    self.assertEqual(clamped(equation, state, dt)['lat'], 0)
+
   def test_moist_reduces_to_dry_on_hybrid_levels(self):
     """With q = 0, the moist hybrid SL class matches the dry one."""
     hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(

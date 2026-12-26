@@ -1814,5 +1814,41 @@ class WindowClampTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(grads['matmul'][3])[clamped], 0.0)
 
 
+class ClampedFractionsTest(absltest.TestCase):
+
+  def test_counts_points_beyond_the_limits(self):
+    grid = spherical_harmonic.Grid.T21()
+    centers = (np.arange(8) + 0.5) / 8
+    lon, sin_lat = np.broadcast_arrays(*grid.nodal_mesh, np.ones((8, 1, 1)))[:2]
+    lat, sigma = np.arcsin(sin_lat), centers[:, None, None] * np.ones_like(lon)
+    row = np.diff(grid.latitudes).min()
+    # A quarter of the points come from 2.5 rows and 2.5 levels further.
+    moved = np.arange(lon.shape[1]) % 4 == 0
+    moved = moved[:, None] & np.ones(lon.shape, bool)
+    lat = np.where(moved, lat - 2.5 * row * np.sign(lat), lat)
+    sigma = np.where(moved, np.where(sigma < 0.5, sigma + 2.5 / 8, sigma), sigma)
+    departure = semi_lagrangian.DeparturePoints(
+        semi_lagrangian.lon_lat_to_cartesian(lon, jnp.sin(lat)),
+        jnp.asarray(sigma, jnp.float32),
+    )
+    for shift, expected in [(1, 1), (3, 0)]:
+      with self.subTest(shift=shift):
+        fractions = semi_lagrangian.clamped_fractions(
+            departure,
+            grid,
+            centers,
+            semi_lagrangian.WindowShifts(lat=shift, vertical=shift),
+        )
+        self.assertAlmostEqual(float(fractions['lat']), expected / 4, places=5)
+        self.assertAlmostEqual(
+            float(fractions['vertical']), expected / 8, places=5
+        )
+    self.assertEmpty(
+        semi_lagrangian.clamped_fractions(
+            departure, grid, centers, semi_lagrangian.WindowShifts(None, None)
+        )
+    )
+
+
 if __name__ == '__main__':
   absltest.main()
