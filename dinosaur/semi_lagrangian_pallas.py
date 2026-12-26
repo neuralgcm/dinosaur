@@ -1199,7 +1199,7 @@ def _make_kernels(layout: _KernelLayout):
     for ref in derivatives_ref:
       put_weights(ref, start, load(2 + size), count)
 
-  def compute_stencils(refs, v, index, with_derivatives):
+  def compute_stencils(refs, v, m, index, with_derivatives):
     """Computes the stencils of the queries of register `v`."""
     queries, lat_table, vertical, _, *stencil_refs = refs
     lon, lat, sigma = [_load(x, v) for x in queries]
@@ -1213,8 +1213,8 @@ def _make_kernels(layout: _KernelLayout):
 
       return derivative
 
-    def store(index, function, x):
-      for _ in range(layout.derivative[min(index % num_axes, 2)]):
+    def store(axis, function, x):
+      for _ in range(layout.derivative[min(axis, 2)]):
         function = differentiate(function)
       if with_derivatives:
         weights, derivatives, (start, cell) = jax.jvp(
@@ -1223,23 +1223,25 @@ def _make_kernels(layout: _KernelLayout):
       else:
         weights, (start, cell) = function(x)
         derivatives = ()
-      store_stencil(stencil_refs, index, start, cell, weights, derivatives)
+      store_stencil(
+          stencil_refs, index + axis, start, cell, weights, derivatives
+      )
 
     store(
-        index,
+        0,
         lambda x: _longitude_stencil(x, order, layout.lon_shift),
         lon,
     )
     num_columns = layout.lat_table_columns
     if layout.bands:
-      first = v // num_p * num_columns
+      first = m * num_columns
       columns = [_load(lat_table, first + n) for n in range(num_columns)]
     else:
       columns = [lat_table[0, n] for n in range(num_columns)]
-    store(index + 1, lambda x: _latitude_stencil(x, columns, order), lat)
+    store(1, lambda x: _latitude_stencil(x, columns, order), lat)
     for g, source in enumerate(sources):
       columns = [
-          _load(vertical[g][0], v // num_p * source.table_columns + n)
+          _load(vertical[g][0], m * source.table_columns + n)
           for n in range(source.table_columns)
       ]
       stencil = functools.partial(
@@ -1248,15 +1250,13 @@ def _make_kernels(layout: _KernelLayout):
           order=source.order,
           num_nodes=source.num_nodes,
       )
-      store(index + 2 + g, stencil, sigma)
+      store(2 + g, stencil, sigma)
 
-  def visit_register(step, refs, v, index, visit):
+  def visit_register(step, refs, m, p, index, visit):
     """Calls `visit(g, refs, position)` for every source of a register."""
     _, _, vertical, (ring, scratch), stencils, ranges = refs
     lon_refs, lat_refs, level_refs = [scratch[n::3] for n in range(3)]
     any_limited = any(s.limited_start < s.channels for s in sources)
-    m, p = divmod(v, num_p)
-
     lon0, num_lon = load_range(ranges, index, size)
     # Up to `counts[-1]` columns that are in the ring are taken together.
     above = [num_lon > n for n in counts]
@@ -1307,14 +1307,34 @@ def _make_kernels(layout: _KernelLayout):
 
   def visit_registers(step, refs, visit, with_derivatives=False):
     """Calls `visit(v, g, refs, position)` for every register and source."""
-    for first in range(0, lift.registers, _BATCH):
-      batch = range(first, min(first + _BATCH, lift.registers))
-      for v in batch:
-        compute_stencils(refs, v, (v - first) * num_axes, with_derivatives)
-      for v in batch:
+
+    # Loops compile several times faster than unrolled code, whose size grows
+    # with the number of levels, and run almost as fast.
+    def visit_batch(batch, _):
+      first = batch * _BATCH
+      count = jnp.minimum(_BATCH, lift.registers - first)
+
+      def prepare(n, _):
+        m = _divide_column(first + n, num_p)
+        compute_stencils(refs, first + n, m, n * num_axes, with_derivatives)
+
+      def run(n, _):
+        v = first + n
+        m = _divide_column(v, num_p)
         visit_register(
-            step, refs, v, (v - first) * num_axes, functools.partial(visit, v)
+            step,
+            refs,
+            m,
+            v - m * num_p,
+            n * num_axes,
+            functools.partial(visit, v),
         )
+
+      lax.fori_loop(0, count, prepare, None)
+      lax.fori_loop(0, count, run, None)
+
+    num_batches = -(-lift.registers // _BATCH)
+    lax.fori_loop(0, num_batches, visit_batch, None)
 
   def is_filling(step):
     """Whether the window of an arrival row is still incomplete."""
