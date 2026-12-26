@@ -2635,7 +2635,8 @@ class SemiLagrangianPrimitiveEquations(
       a barely-contracting iteration.
     interpolation_method: 'gather', 'matmul', or None (auto-selects 'matmul'
       on TPU or when `coords.spmd_mesh` shards a spatial axis, and 'gather'
-      otherwise).
+      otherwise). 'pallas' is a faster kernel for TPU (see
+      `semi_lagrangian.interpolate_3d`).
     max_lat_shift: maximum meridional displacement per step, in latitude
       cells: departure points further from their arrival row are clamped to
       this window (and trajectory midpoints to half of it) on every
@@ -2665,10 +2666,10 @@ class SemiLagrangianPrimitiveEquations(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
   max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_VERTICAL_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
@@ -4325,10 +4326,10 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
   max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_VERTICAL_SHIFT, kw_only=True
   )
 
   def __post_init__(self):

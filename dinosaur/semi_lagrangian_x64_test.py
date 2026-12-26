@@ -411,10 +411,13 @@ class TransportTest(parameterized.TestCase):
     v = jnp.broadcast_to(v2, (layers,) + grid.nodal_shape)
     sigma_dot = jnp.zeros((layers + 1,) + grid.nodal_shape)
     dt = 0.1
+    max_lat_shift = 6  # The flow crosses about 4 latitude cells per step.
     departure = semi_lagrangian.departure_points_3d(
-        u, v, sigma_dot, coords, dt=dt
+        u, v, sigma_dot, coords, dt=dt, max_lat_shift=max_lat_shift
     )
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', max_lat_shift=max_lat_shift
+    )
     u_rot, v_rot = semi_lagrangian.transport_wind(
         u, v, departure, coords.vertical, interpolator, rotate=True
     )

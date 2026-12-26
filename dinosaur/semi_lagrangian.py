@@ -73,13 +73,16 @@ import numpy as np
 import tree_math
 
 Array = typing.Array
-InterpolationMethod = Literal['gather', 'matmul']
+InterpolationMethod = Literal['gather', 'matmul', 'pallas']
 
-# Default limit, in grid cells, on the displacement of a departure point from
-# its arrival point in latitude and in the vertical (`max_lat_shift` and
-# `max_vertical_shift`; see `interpolate_3d`).
-DEFAULT_MAX_SHIFT = 6
-_INTERPOLATION_METHODS = ('gather', 'matmul')
+# Default limits, in grid cells, on the displacement of a departure point from
+# its arrival point in latitude and in the vertical (see `interpolate_3d`). On
+# ERA5 winds, 30 minutes are less than 1 latitude cell at TL127 and 2 at TL255,
+# but up to 12 levels at a few points with 32 levels. There is no limit in
+# longitude, where cells get small: next to the poles, displacements reach 40.
+DEFAULT_MAX_LAT_SHIFT = 3
+DEFAULT_MAX_VERTICAL_SHIFT = 6
+_INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
 
 #  =============================================================================
@@ -224,7 +227,7 @@ def validate_window_shift(name: str, max_shift: int | None) -> None:
 
 
 def validate_interpolation_method(method: str | None) -> None:
-  """Raises unless `method` is None, 'gather' or 'matmul'."""
+  """Raises unless `method` is None or a known interpolation method."""
   if method is not None and method not in _INTERPOLATION_METHODS:
     raise ValueError(
         f'unknown interpolation {method=}; valid values are None (auto) or '
@@ -246,6 +249,16 @@ def _resolve_interpolation_method(
   return 'gather'
 
 
+def _windowed_module(resolved_method: str):
+  """Module with the windowed interpolation of 'matmul' or 'pallas'."""
+  if resolved_method == 'pallas':
+    # Imported on use: Pallas is an experimental part of JAX.
+    from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
+
+    return semi_lagrangian_pallas
+  return semi_lagrangian_matmul
+
+
 def _interpolate_2d_multi(
     fields: Array,
     grid: spherical_harmonic.Grid,
@@ -255,7 +268,7 @@ def _interpolate_2d_multi(
     order: str = 'cubic',
     limiter: str | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates [C, nx, ny] or [C, levels, nx, ny] at shared points."""
   lagrange_interpolation.validate_limiter(limiter)
@@ -269,6 +282,21 @@ def _interpolate_2d_multi(
         f'expected field with trailing shape {grid.nodal_shape}; got'
         f' {fields.shape}'
     )
+
+  if resolved == 'pallas':
+    levels = fields.shape[1:-2]
+    if lon.shape == levels + grid.nodal_shape and max_lat_shift is not None:
+      out = _windowed_module(resolved).interpolate_2d_grid_levels(
+          fields.reshape((fields.shape[0], -1) + grid.nodal_shape),
+          grid,
+          lon.reshape((-1,) + grid.nodal_shape),
+          sin_lat.reshape((-1,) + grid.nodal_shape),
+          order=order,
+          limiter=limiter,
+          max_lat_shift=max_lat_shift,
+      )
+      return out.reshape(fields.shape)
+    resolved = 'matmul'
 
   if fields.ndim == 3:
     # [C, nx, ny] with lon [*points]
@@ -412,7 +440,7 @@ class GridInterpolator:
       default=None, kw_only=True
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=DEFAULT_MAX_SHIFT, kw_only=True
+      default=DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
@@ -469,7 +497,7 @@ def _interpolate_horizontal_dispatched(
     order: str,
     limiter: str | None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   return _interpolate_2d_multi(
       field[jnp.newaxis, ...],
@@ -508,8 +536,8 @@ def interpolate_3d(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates a 3-D (or multi-channel 3-D) field at (lon, sin_lat, sigma).
 
@@ -554,7 +582,9 @@ def interpolate_3d(
       'gather' reads the stencil points directly. 'matmul' selects them with
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
-      Both methods evaluate the same (clamped) queries and agree to rounding.
+      'pallas' is a faster TPU kernel for grid-aligned float32 queries with
+      both windows; elsewhere it falls back to 'matmul'. All methods evaluate
+      the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -654,7 +684,7 @@ def interpolate_3d(
   elif lagrange_interpolation.is_windowed_3d(
       lon, grid, max_lat_shift, max_vertical_shift
   ):
-    out_4d, _ = semi_lagrangian_matmul.interpolate_3d_grid(
+    out_4d, _ = _windowed_module(resolved).interpolate_3d_grid(
         fields_4d,
         grid,
         lon,
@@ -699,8 +729,8 @@ def _interpolate_3d_mixed(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray | None]:
   """Interpolates a stack of fields of which only some channels are limited.
 
@@ -789,7 +819,7 @@ def _interpolate_3d_mixed(
           lon, grid, max_lat_shift, max_vertical_shift
       )
   ):
-    return semi_lagrangian_matmul.interpolate_3d_grid(
+    return _windowed_module(resolved).interpolate_3d_grid(
         fields_4d,
         grid,
         lon,
@@ -927,7 +957,7 @@ def horizontal_departure_points(
     iterations: int = 2,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> DeparturePoints:
   """Solves for departure points of horizontal-only trajectories.
 
@@ -965,8 +995,8 @@ def horizontal_departure_points(
     initial_guess: optional departure points to warm-start the iteration
       (e.g. a predictor stage's or the previous step's solution, following
       the IFS practice noted above); defaults to the arrival points.
-    method: 'gather', 'matmul', or None (auto-selected per backend/mesh); see
-      `interpolate_3d`.
+    method: 'gather', 'matmul', 'pallas', or None (auto-selected per
+      backend/mesh); see `interpolate_3d`.
     max_lat_shift: latitude displacement limit, in cells, of the transport
       this solve serves (see `interpolate_3d`). The trajectory midpoint lies
       about half as far from the arrival point as the departure point, so
@@ -1035,8 +1065,8 @@ def departure_points_3d(
     vertical_nodes: VerticalNodes | None = None,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> DeparturePoints:
   """Solves for 3-D departure points of trajectories arriving at layer centers.
 
@@ -1061,8 +1091,8 @@ def departure_points_3d(
       `sigma_dot` the rate of change of that node coordinate).
     initial_guess: optional departure points to warm-start the iteration;
       defaults to the arrival points. See `horizontal_departure_points`.
-    method: 'gather', 'matmul', or None (auto-selected per backend/mesh); see
-      `interpolate_3d`.
+    method: 'gather', 'matmul', 'pallas', or None (auto-selected per
+      backend/mesh); see `interpolate_3d`.
     max_lat_shift: latitude displacement limit, in cells, of the transport
       this solve serves (see `interpolate_3d`).
     max_vertical_shift: vertical displacement limit, in cells, of the same.
@@ -1137,7 +1167,7 @@ def departure_points_3d(
       and len(boundaries_np) >= 2
   )
   use_fused_matmul = (
-      resolved_mid_method == 'matmul'
+      resolved_mid_method in ('matmul', 'pallas')
       and can_fuse_midpoint
       and mid_lat_shift is not None
       and mid_vertical_shift is not None
@@ -1179,8 +1209,9 @@ def departure_points_3d(
       sigma_mid = (sigma_arrival + sigma_departure) / 2
       lon_mid, sin_lat_mid = cartesian_to_lon_sin_lat(midpoint)
       if use_fused_matmul:
+        module = _windowed_module(resolved_mid_method)
         wind_mid, sigma_dot_mid = (
-            semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
+            module.interpolate_3d_wind_and_sigma_dot(
                 wind,
                 sigma_dot_arr,
                 grid,
@@ -1276,7 +1307,7 @@ def transport_scalar(
     *,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Remaps scalar field(s) to arrival points along 3-D trajectories.
 
@@ -1386,7 +1417,7 @@ def transport_wind(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Remaps horizontal winds to arrival points along 3-D trajectories.
 
@@ -1486,7 +1517,7 @@ def transport_wind_and_scalars(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> TransportedWindAndScalars:
   """Remaps winds and scalars along the same 3-D trajectories in one pass.
 
