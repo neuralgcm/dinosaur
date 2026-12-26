@@ -579,11 +579,9 @@ def interpolate_3d(
       'gather' reads the stencil points directly. 'matmul' selects them with
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
-      Both methods evaluate the same (clamped) queries and agree to rounding.
       'pallas' is a faster TPU kernel for grid-aligned float32 queries with
-      both windows; elsewhere it falls back to 'matmul'. It also clamps zonal
-      displacements, to at least as many cells, and interpolates the rows near
-      the poles from fewer longitudes (see `semi_lagrangian_pallas`).
+      both windows; elsewhere it falls back to 'matmul'. All methods evaluate
+      the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is

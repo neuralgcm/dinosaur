@@ -104,52 +104,6 @@ def _setup(grid, levels, channels, *, cells=1.0, seed=0):
   return to_jax(fields), jax.tree.map(to_jax, queries), centers
 
 
-@functools.partial(jax.jit, static_argnums=(0, 2, 4))
-def _reference(interpolate, fields, grid, queries, shift):
-  """Interpolates by 'gather' what the kernel does.
-
-  That is, from the same thinned rows and at the same clamped longitudes.
-
-  Args:
-    interpolate: function of (fields, grid, queries), for grid-aligned queries.
-    fields: pytree of [..., lon, lat] fields.
-    grid: the full grid.
-    queries: departure points, [level, lon, lat] each.
-    shift: latitude window half-width.
-
-  Returns:
-    The [..., lon, lat] outputs of `interpolate`.
-  """
-  lon_shift = semi_lagrangian_pallas._max_lon_shift(shift)
-  results = []
-  for segment in semi_lagrangian_pallas._segments(grid, shift, lon_shift):
-    stride = grid.longitude_nodes // segment.kept_lons
-    kept = _grid(segment.kept_lons, grid.latitude_nodes)
-    thinned = jax.tree.map(lambda x: x[..., ::stride, :], fields)  # pylint: disable=cell-var-from-loop
-
-    def interpolate_thinned(lon, *points):
-      """Interpolates at every `stride`-th arrival longitude."""
-      arrival = kept.nodal_axes[0][:, np.newaxis].astype(np.float32)  # pylint: disable=cell-var-from-loop
-      limit = 2 * np.pi * lon_shift / kept.longitude_nodes  # pylint: disable=cell-var-from-loop
-      change = (lon - arrival + np.pi) % (2 * np.pi) - np.pi
-      if limit < np.pi:
-        lon = arrival + jnp.clip(change, -limit, limit)
-      return interpolate(thinned, kept, (lon, *points))  # pylint: disable=cell-var-from-loop
-
-    # [level, lon, lat] -> [level, kept lon, first lon, lat]
-    split = [
-        x.reshape(x.shape[0], segment.kept_lons, stride, -1) for x in queries
-    ]
-    out = jax.vmap(interpolate_thinned, in_axes=2, out_axes=-2)(*split)
-    rows = np.s_[..., segment.start : segment.stop]
-
-    def merge(x):
-      return x.reshape(x.shape[:-3] + (grid.longitude_nodes, x.shape[-1]))
-
-    results.append(jax.tree.map(lambda x: merge(x)[rows], out))  # pylint: disable=cell-var-from-loop
-  return jax.tree.map(lambda *xs: jnp.concatenate(xs, axis=-1), *results)
-
-
 def set_up_kernel(test):
   """Makes `test` run the kernel, off TPU in the Pallas interpreter."""
   if jax.default_backend() != 'tpu' and jax.__version_info__ < _MIN_JAX_VERSION:
@@ -171,8 +125,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
   @parameterized.parameters(
       # Partly filled registers, padded levels.
       dict(vertical_order='linear', n_lon=96, levels=11, shift=1),
-      # Several longitudes per lane and levels per sublane. Polar rows keep 10
-      # longitudes, not a multiple of the 4 per lane.
+      # Several longitudes per lane and levels per sublane.
       dict(n_lon=320, levels=16, n_lat=16),
       # Displacements beyond the window are clamped.
       dict(order='linear', vertical_order='linear', cells=12),
@@ -214,7 +167,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
           max_vertical_shift=shift,
       )
 
-    expected = _reference(interpolate, fields, grid, queries, shift)
+    expected = interpolate(fields, grid, queries)
     actual = interpolate(fields, grid, queries, 'pallas')
     np.testing.assert_allclose(actual, expected, atol=30 * _TOLERANCE)
 
@@ -286,11 +239,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
       return function(state)
 
-    # Differences are due to the thinned polar rows. Gradients of single values
-    # are more sensitive to that.
     expected = step_and_gradient('gather')
     actual = step_and_gradient('pallas')
-    for a, b, tolerance in zip(actual, expected, (1e-3, 3e-2)):
+    for a, b, tolerance in zip(actual, expected, (1e-4, 3e-3)):
       # The winds, whose divergence is small, set the scale of both.
       winds = jnp.abs(b.vorticity).max()
       scale = jax.tree.map(lambda x: jnp.abs(x).max(), b)
@@ -303,18 +254,18 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       )
 
   @parameterized.named_parameters(
-      # Many queries are clamped, in every direction.
+      # Many queries are clamped in latitude and height.
       dict(testcase_name='clamped', n_lon=64, cells=4),
       dict(testcase_name='limiter', limiter='quasi_monotone', trilinear=True),
       # The adjoint takes a call for each channel.
-      dict(testcase_name='little_memory', scratch_kib=2600, num_calls=2),
-      # No space for rotated copies of the source rows either.
+      dict(testcase_name='little_memory', scratch_kib=3200, num_calls=2),
+      # Fewer longitudes can take the fast path, too.
       dict(
           testcase_name='less_memory',
           limiter='quasi_monotone',
-          scratch_kib=1480,
+          scratch_kib=2150,
           num_calls=2,
-          compact=True,
+          ring_shift=1,
       ),
       # The slabs share the kernel, which JAX traces only once.
       dict(testcase_name='slabs_of_levels', levels=20, shift=1),
@@ -329,7 +280,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       shift=2,
       scratch_kib=2**14,
       num_calls=1,
-      compact=False,
+      ring_shift=8,
   ):
     grid = _grid(n_lon, n_lon // 2)
     fields, queries, nodes = _setup(grid, levels, 2, cells=cells)
@@ -353,10 +304,10 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       )
 
     call_kernel = semi_lagrangian_pallas._call_kernel
-    calls = []  # For each call, whether it is the adjoint and the ring compact.
+    calls = []  # For each call, whether it is the adjoint, and its ring.
 
     def record(inputs, layout, interpret, out_ct=None, tangents=None):
-      calls.append((out_ct is not None, layout.compact))
+      calls.append((out_ct is not None, layout.ring_shift))
       return call_kernel(inputs, layout, interpret, out_ct, tangents)
 
     jax.clear_caches()
@@ -367,14 +318,13 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         mock.patch.object(module, '_call_kernel', record),
     ):
       self._check_values_and_gradients(
-          lambda x: _reference(interpolate, x[0], grid, x[1:], shift),
+          lambda x: interpolate(x[0], grid, x[1:]),
           lambda x: interpolate(x[0], grid, x[1:], 'pallas'),
           (fields, *queries),
       )
     jax.clear_caches()
     if not trilinear:
-      self.assertEqual(calls.count((True, compact)), num_calls)
-      self.assertEqual({c for _, c in calls}, {compact})
+      self.assertEqual(calls.count((True, ring_shift)), num_calls)
 
   def test_batched_gradients(self):
     grid = _grid(32, 16)
@@ -455,7 +405,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       return interpolate(inputs[0], grid, inputs[1:], 'pallas')
 
     self._check_values_and_gradients(
-        lambda x: _reference(interpolate, x[0], grid, x[1:], shift),
+        lambda x: interpolate(x[0], grid, x[1:]),
         pallas,
         inputs,
     )
@@ -506,7 +456,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
     def reference(fields, *queries):
       gather = functools.partial(interpolate, method='gather')
-      return _reference.__wrapped__(gather, fields, grid, queries, 1)
+      return gather(fields, grid, queries)
 
     def pallas(fields, *queries):
       return interpolate(fields, grid, queries, 'pallas')
@@ -546,7 +496,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         interpolate, semi_lagrangian_pallas.interpolate_3d_wind_and_sigma_dot
     )
     self._check_values_and_gradients(
-        lambda x: _reference(gather, x[:2], grid, x[2:], 1),
+        lambda x: gather(x[:2], grid, x[2:]),
         lambda x: pallas(x[:2], grid, x[2:]),
         inputs,
         tolerances=(30 * _TOLERANCE, _TOLERANCE),
