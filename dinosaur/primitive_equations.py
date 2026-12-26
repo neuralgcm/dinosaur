@@ -2425,8 +2425,11 @@ def _transport_state(
           num_low_order=len(nodal_names) if with_low_order_tracers else 0,
       )
   )
+  # Hold out the large mean of `ln pₛ` to avoid float32 rounding errors.
+  log_sp = jnp.asarray(state.log_surface_pressure)
+  log_sp_anomaly = log_sp.at[..., 0, 0].set(0)
   log_surface_pressure = _transport_log_surface_pressure(
-      equation, state.log_surface_pressure, departure
+      equation, log_sp_anomaly, departure
   )
 
   num_modal = len(modal_names)
@@ -2449,7 +2452,10 @@ def _transport_state(
       if with_low_order_tracers
   }
   result = transported.replace(
-      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers}
+      log_surface_pressure=(
+          transported.log_surface_pressure + (log_sp - log_sp_anomaly)
+      ),
+      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers},
   )
   return result, low_order_tracers
 
@@ -2901,8 +2907,12 @@ def _get_vertical_discretization_coeffs(
   # resulting `α_1 = 1` convention.
   safe_p_k_minus_half = jnp.maximum(p_k_minus_half, 1e-6 * p_surface)
   safe_p_k_plus_half = jnp.maximum(p_k_plus_half, 1e-6 * p_surface)
-  log_p_interface_ratio = jnp.log(safe_p_k_plus_half / safe_p_k_minus_half)
-  alpha_k = 1 - (p_k_minus_half / dp_ref) * log_p_interface_ratio
+  log_p_interface_ratio = jax_numpy_utils.accurate_log(
+      jax_numpy_utils.divide(safe_p_k_plus_half, safe_p_k_minus_half)
+  )
+  alpha_k = (
+      1 - jax_numpy_utils.divide(p_k_minus_half, dp_ref) * log_p_interface_ratio
+  )
   return alpha_k, log_p_interface_ratio
 
 
@@ -3277,38 +3287,58 @@ def _get_pgf_lps_coefficient(
   # Avoid division by zero for empty layers
   dp = jnp.maximum(dp, 1e-6 * surface_pressure)
   vertical_weight_psg = log_p_interface_ratio * b_minus + alpha_k * db
-  return (R * temperature / dp) * vertical_weight_psg * surface_pressure
+  return (
+      jax_numpy_utils.divide(R * temperature, dp)
+      * vertical_weight_psg
+      * surface_pressure
+  )
 
 
-def _get_pgf_lps_coefficient_numpy(
+def _get_implicit_lps_coefficient(
     temperature: np.ndarray,
     surface_pressure: float,
     coords: hybrid_coordinates.HybridCoordinates,
     R: float,
 ) -> np.ndarray:
-  """NumPy version of PGF coefficient for the implicit matrix."""
-  # Discretized term from Simmons & Burridge (1981) to ensure conservation.
-  # The term corresponds to `C.'II_k` in `C_k · ∇ln(p_s)`. Defining:
-  # vertical_weight_psg = [ ln(p_{k+1/2}/p_{k-1/2}) * B_{k-1/2} + α_k * ΔB_k ]
-  # C_k = (R T_v / Δp_k) * vertical_weight_psg * p_s
-  alpha_k, log_p_interface_ratio = _get_vertical_discretization_coeffs_numpy(
+  """Coefficient of ln(p_s) in the implicit divergence tendency.
+
+  Besides the coefficient of ∇ln(p_s) in the pressure-gradient force (see
+  `_get_pgf_lps_coefficient`), this includes the derivative of the geopotential
+  of `temperature` with respect to ln(p_s), because the pressure of the levels
+  depends on p_s. In an isothermal atmosphere, the two add up to
+  `R * temperature` on all levels. On sigma levels, the geopotential does not
+  depend on p_s.
+
+  Args:
+    temperature: reference temperature of each layer.
+    surface_pressure: reference surface pressure.
+    coords: vertical coordinates.
+    R: ideal gas constant.
+
+  Returns:
+    An array of shape `(layers,)`.
+  """
+  alpha, log_p_ratio = _get_vertical_discretization_coeffs_numpy(
       coords, surface_pressure
   )
-  b_boundaries = coords.b_boundaries
-  # b_minus is B_{k-1/2} (top of layer k)
-  b_minus = b_boundaries[:-1]
-  db = np.diff(b_boundaries, axis=0)
-
-  # Pressure thickness at full levels
-  # dp_k = p_{k+1/2} - p_{k-1/2} = (A_{k+1/2} - A_{k-1/2}) + (B_{k+1/2} - B_{k-1/2}) * p_s
-  # Since p_s is scalar here (reference pressure), this is just the layer thickness
-  # computed by the coordinates object for that pressure.
-  p_half = coords.a_boundaries + coords.b_boundaries * surface_pressure
-  dp = np.diff(p_half, axis=0)
-  dp = np.maximum(dp, 1e-6 * surface_pressure)
-
-  vertical_weight_psg = log_p_interface_ratio * b_minus + alpha_k * db
-  return (R * temperature / dp) * vertical_weight_psg * surface_pressure
+  b = coords.b_boundaries
+  p_half = coords.a_boundaries + b * surface_pressure
+  dp = np.diff(p_half)
+  db = np.diff(b)
+  pgf = temperature / dp * (log_p_ratio * b[:-1] + alpha * db)
+  # Derivatives with respect to p_s of ln(p_{k+1/2} / p_{k-1/2}) and α_k. A
+  # model top at p = 0 is clipped to a multiple of p_s.
+  dlog_p = b / np.maximum(p_half, 1e-6 * surface_pressure)
+  dlog_p[p_half <= 1e-6 * surface_pressure] = 1 / surface_pressure
+  dlog_p_ratio = np.diff(dlog_p)
+  p_minus = p_half[:-1]
+  dalpha = -(
+      (b[:-1] - p_minus * db / dp) / dp * log_p_ratio
+      + p_minus / dp * dlog_p_ratio
+  )
+  below = temperature * dlog_p_ratio
+  geopotential = np.cumsum(below[::-1])[::-1] - below + dalpha * temperature
+  return R * surface_pressure * (pgf + geopotential)
 
 
 def _get_implicit_term_matrix_hybrid(
@@ -3323,7 +3353,7 @@ def _get_implicit_term_matrix_hybrid(
   h = get_temperature_implicit_weights_hybrid(
       coords.vertical, reference_temperature, kappa, p_s_ref=p_s_ref
   )
-  pgf_lps_coeff = _get_pgf_lps_coefficient_numpy(
+  pgf_lps_coeff = _get_implicit_lps_coefficient(
       reference_temperature, p_s_ref, coords.vertical, ideal_gas_constant
   )
   levels = coords.vertical
@@ -3378,7 +3408,7 @@ def hybrid_vertical_advection(
   flux_sum = lax.slice_in_dim(
       flux_padded, 1, None, axis=axis
   ) + lax.slice_in_dim(flux_padded, 0, -1, axis=axis)
-  return -0.5 * flux_sum / pressure_thickness
+  return jax_numpy_utils.divide(-0.5 * flux_sum, pressure_thickness)
 
 
 @dataclasses.dataclass
@@ -3543,7 +3573,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
           self.physics_specs.R,
           vertical_coeffs=vertical_coeffs,
       )
-      pgf_coeff_ref_linear = _get_pgf_lps_coefficient_numpy(
+      pgf_coeff_ref_linear = _get_implicit_lps_coefficient(
           self.reference_temperature,
           self.p_s_ref,
           self.nondim_levels,
@@ -3660,20 +3690,17 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     #   (ω/p)_k = (v·∇ln p)_k
     #             - (ln(p_{k+½}/p_{k-½}) Σ_{j<k} Dᵐ_j + α_k Dᵐ_k) / Δp_k
     vertical_weight = log_p_ratio * b_boundaries[:-1] + alpha * db
-    v_dot_grad_ln_p = (
-        aux_state.u_dot_grad_log_sp
-        * nodal_surface_pressure
-        * vertical_weight
-        / dp
+    v_dot_grad_ln_p = jax_numpy_utils.divide(
+        aux_state.u_dot_grad_log_sp * nodal_surface_pressure * vertical_weight,
+        dp,
     )
     mass_divergence = aux_state.mass_divergence
     cumulative = jax_numpy_utils.cumsum(
         mass_divergence, axis=0, sharding=self.coords.dycore_sharding
     )
-    omega_over_p = (
-        v_dot_grad_ln_p
-        - (log_p_ratio * (cumulative - mass_divergence) + alpha * mass_divergence)
-        / dp
+    omega_over_p = v_dot_grad_ln_p - jax_numpy_utils.divide(
+        log_p_ratio * (cumulative - mass_divergence) + alpha * mass_divergence,
+        dp,
     )
     temperature = self.T_ref + aux_state.temperature_variation
     if self.humidity_key is not None:
@@ -3744,10 +3771,11 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     delta_b = levels.sigma_thickness[:, np.newaxis, np.newaxis]
     if include_linearization_residual:
       # Linearization error from the divergence term is treated explicitly
+      inverse_pressure = jax_numpy_utils.divide(1.0, nodal_surface_pressure)
       div_a_term = jnp.sum(
           aux_state.divergence
           * delta_a
-          * (1 / nodal_surface_pressure - 1 / self.p_s_ref),
+          * (inverse_pressure - 1 / self.p_s_ref),
           axis=0,
       )
     else:
@@ -4102,8 +4130,8 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     node_centers = self._reference_vertical_nodes.centers
     delta_nodes = np.diff(node_centers)[:, np.newaxis, np.newaxis]
     delta_pressure = pressure_centers[1:] - pressure_centers[:-1]
-    interior_rate = (
-        aux_state.mass_flux_full[1:-1] * delta_nodes / delta_pressure
+    interior_rate = jax_numpy_utils.divide(
+        aux_state.mass_flux_full[1:-1] * delta_nodes, delta_pressure
     )
     sigma_dot = jnp.pad(interior_rate, [(1, 1), (0, 0), (0, 0)])
     # ΔB weights sum to one, so this is the mean wind whose product with
@@ -4131,7 +4159,7 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         method=method,
         sharding=self.coords.dycore_sharding,
     )
-    pgf_lps_coeff = _get_pgf_lps_coefficient_numpy(
+    pgf_lps_coeff = _get_implicit_lps_coefficient(
         self.reference_temperature,
         self.p_s_ref,
         self.nondim_levels,

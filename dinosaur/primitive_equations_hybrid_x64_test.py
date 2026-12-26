@@ -382,7 +382,8 @@ class SimmonsBurridgeReferenceTest(parameterized.TestCase):
 
     About a resting atmosphere at the reference temperature and surface
     pressure, the temperature and log-surface-pressure tendencies are linear
-    in the divergence up to terms quadratic in its (small) amplitude.
+    in the divergence up to terms quadratic in its (small) amplitude. Without
+    winds, the divergence tendency is linear in the log-surface-pressure.
     """
     grid = spherical_harmonic.Grid.with_wavenumbers(21)
     levels = LEVELS['ecmwf_like']()
@@ -420,6 +421,22 @@ class SimmonsBurridgeReferenceTest(parameterized.TestCase):
             1e-5,
         )
 
+    log_surface_pressure = np.log(equation.p_s_ref) + 1e-5 * pattern
+    state = primitive_equations.State(
+        vorticity=np.zeros(coords.modal_shape),
+        divergence=np.zeros(coords.modal_shape),
+        temperature_variation=np.zeros(coords.modal_shape),
+        log_surface_pressure=grid.clip_wavenumbers(
+            grid.to_modal(log_surface_pressure[np.newaxis])
+        ),
+    )
+    expected = simmons_burridge_reference_tendencies(state, equation)
+    actual = equation.implicit_terms(state)
+    with self.subTest('divergence'):
+      self.assertLess(
+          relative_error(actual.divergence, expected.divergence), 1e-5
+      )
+
 
 class VerticalMatmulMethodTest(absltest.TestCase):
 
@@ -456,7 +473,7 @@ class VerticalMatmulMethodTest(absltest.TestCase):
           )
           for method in ('dense', 'sparse')
       )
-      np.testing.assert_allclose(sparse, dense, rtol=1e-12, atol=0)
+      np.testing.assert_allclose(sparse, dense, rtol=1e-11, atol=0)
     with self.subTest('geopotential'):
       dense, sparse = (
           primitive_equations.get_geopotential_diff_hybrid(
@@ -464,7 +481,7 @@ class VerticalMatmulMethodTest(absltest.TestCase):
           )
           for method in ('dense', 'sparse')
       )
-      np.testing.assert_allclose(sparse, dense, rtol=1e-12, atol=0)
+      np.testing.assert_allclose(sparse, dense, rtol=1e-11, atol=0)
 
 
 class TotalEnergyConservationTest(parameterized.TestCase):

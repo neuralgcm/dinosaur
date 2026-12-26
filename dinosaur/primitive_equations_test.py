@@ -923,6 +923,21 @@ class ExplicitTermsSplitTest(parameterized.TestCase):
         )
 
 
+def assert_log_surface_pressure_transport_ignores_mean(equation, state, dt):
+  """Checks that the mean of `ln pₛ` adds no rounding error to transport."""
+  departure = equation.departure_points(equation.nodal_velocities(state), dt)
+  log_sp = jnp.asarray(state.log_surface_pressure)
+  zero_mean = state.replace(log_surface_pressure=log_sp.at[..., 0, 0].set(0))
+  actual = equation.semi_lagrangian_transport(state, departure)
+  expected = equation.semi_lagrangian_transport(zero_mean, departure)
+  np.testing.assert_allclose(
+      actual.log_surface_pressure,
+      expected.log_surface_pressure.at[..., 0, 0].add(log_sp[..., 0, 0]),
+      rtol=1e-6,
+      atol=1e-7,
+  )
+
+
 class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
   """Tests for the semi-Lagrangian primitive equations (dry, sigma)."""
 
@@ -1001,6 +1016,13 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
     )
     max_divergence = np.abs(grid.to_nodal(final.divergence)).max()
     self.assertLess(float(max_divergence), 2e-2)
+
+  def test_log_surface_pressure_transport_ignores_mean(self):
+    equation, _, state = self._setup(
+        spherical_harmonic.Grid.T21(), perturbation=True
+    )
+    dt = self._nondim_minutes(equation.physics_specs, 30)
+    assert_log_surface_pressure_transport_ignores_mean(equation, state, dt)
 
   def test_baroclinic_wave_consistency_with_eulerian(self):
     """SL at dt=30min tracks the Eulerian core at dt=10min."""
@@ -1199,7 +1221,8 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
       )
       finals[smoothed] = step(state0)
     jax.tree.map(
-        lambda x, y: np.testing.assert_allclose(x, y, atol=1e-6),
+        # separately compiled programs differ by float32 rounding, more on GPU.
+        lambda x, y: np.testing.assert_allclose(x, y, atol=1e-5),
         finals[True],
         finals[False],
     )
@@ -1488,6 +1511,46 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
         np.isfinite(grid.to_nodal(settls_final.temperature_variation)).all()
     )
     np.testing.assert_allclose(settls_final.sim_time, 48 * dt, rtol=1e-5)
+
+  def test_settls_is_stable_on_hybrid_levels(self):
+    """Gravity waves grow if a linear term is missing from the implicit ones.
+
+    An implicit factor of 1 leaves SETTLS no margin for such a term.
+    """
+    physics_specs = units.SimUnits.from_si()
+    grid = spherical_harmonic.Grid.T21()
+    vertical = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+        16, p_top=10.0
+    )
+    coords = coordinate_systems.CoordinateSystem(grid, vertical)
+    init_fn, aux_features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state0 = (
+        init_fn()
+        + primitive_equations_states.baroclinic_perturbation_jw(
+            coords, physics_specs
+        )
+    )
+    equation = primitive_equations.SemiLagrangianPrimitiveEquationsHybrid(
+        aux_features[xarray_utils.REF_TEMP_KEY],
+        primitive_equations.truncated_modal_orography(
+            aux_features[xarray_utils.OROGRAPHY], coords
+        ),
+        coords,
+        physics_specs,
+    )
+    dt = self._nondim_minutes(physics_specs, 30)
+    init_fn = time_integration.semi_lagrangian_settls_init(
+        equation, dt, implicit_factor=1
+    )
+    step_fn = jax.jit(
+        time_integration.semi_lagrangian_settls(equation, dt, implicit_factor=1)
+    )
+    final, _ = time_integration.repeated(step_fn, 47)(init_fn(state0))
+    # measured 0.005, against 3 without the dependence of the geopotential on
+    # surface pressure
+    self.assertLess(np.abs(grid.to_nodal(final.divergence)).max(), 0.02)
 
   def test_sim_time_advances_by_dt_per_step(self):
     equation, _, state0 = self._setup(spherical_harmonic.Grid.T21())
@@ -2103,6 +2166,14 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     reconstructed = jax.tree.map(lambda x, y: x + y, advective, nonadvective)
     assert_states_close(full, reconstructed, rtol=1e-4, atol=1e-6)
 
+  def test_log_surface_pressure_transport_ignores_mean(self):
+    hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
+        8, sigma_exponent=1.5, stretch_exponent=0.5
+    )
+    equation, state, _, _ = self._hybrid_setup(hybrid_levels)
+    dt = self._nondim_minutes(equation.physics_specs, 30)
+    assert_log_surface_pressure_transport_ignores_mean(equation, state, dt)
+
   def test_moist_reduces_to_dry_on_hybrid_levels(self):
     """With q = 0, the moist hybrid SL class matches the dry one."""
     hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
@@ -2467,6 +2538,8 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
 
     for method, backend in (('gather', 'cpu'), ('matmul', 'tpu')):
       with self.subTest(method=method, backend=backend):
+        if backend == 'tpu' and jax.default_backend() == 'gpu':
+          self.skipTest('some GPUs lack the dot algorithms used on TPU')
         eq = dataclasses.replace(base_eq, interpolation_method=method)
         with mock.patch.object(jax, 'default_backend', return_value=backend):
           jax.clear_caches()
@@ -2931,6 +3004,43 @@ class PrimitiveEquationsHybridTest(parameterized.TestCase):
         nodal_surface_pressure_hybrid,
         nodal_surface_pressure_sigma,
         rtol=1e-3,
+    )
+
+  def test_gradients_do_not_depend_on_mass_unit(self):
+    # In the default units, squares of pressures overflow in float32.
+    def gradient(scale):
+      physics_specs = units.SimUnits.from_si(scale=scale)
+      coords = coordinate_systems.CoordinateSystem(
+          spherical_harmonic.Grid.T21(),
+          hybrid_coordinates.HybridCoordinates.analytic_levels(
+              8, sigma_exponent=1.5, stretch_exponent=0.5
+          ),
+      )
+      state_fn, features = primitive_equations_states.steady_state_jw(
+          coords, physics_specs
+      )
+      state = state_fn()
+      state += primitive_equations_states.baroclinic_perturbation_jw(
+          coords, physics_specs
+      )
+      state = state.replace(divergence=0.2 * state.vorticity)
+      state = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), state)
+      equation = primitive_equations.PrimitiveEquationsHybrid(
+          features[xarray_utils.REF_TEMP_KEY],
+          primitive_equations.truncated_modal_orography(
+              features[xarray_utils.OROGRAPHY], coords
+          ),
+          coords,
+          physics_specs,
+      )
+      tendency, vjp = jax.vjp(equation.explicit_terms, state)
+      return vjp(tendency)[0].log_surface_pressure
+
+    expected = gradient(scales.ATMOSPHERIC_SCALE)
+    actual = gradient(scales.DEFAULT_SCALE)
+    self.assertGreater(np.abs(expected).max(), 0)
+    np.testing.assert_allclose(
+        actual, expected, atol=1e-3 * np.abs(expected).max()
     )
 
   @parameterized.parameters(

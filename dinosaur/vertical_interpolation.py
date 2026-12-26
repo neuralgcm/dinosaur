@@ -59,7 +59,7 @@ def _dot_interp(x, xp, fp):
   i = jnp.arange(n)
   dx = xp[1:] - xp[:-1]
   delta = x - xp[:-1]
-  w = delta / dx
+  w = jax_numpy_utils.divide(delta, dx)
   w_left = jnp.pad(1 - w, [(0, 1)])
   w_right = jnp.pad(w, [(1, 0)])
   u = jnp.searchsorted(xp, x, side='right', method='compare_all')
@@ -111,7 +111,7 @@ def linear_interp_with_linear_extrap(
   i = jnp.arange(n)
   dx = xp[1:] - xp[:-1]
   delta = x - xp[:-1]
-  w = delta / dx
+  w = jax_numpy_utils.divide(delta, dx)
   w_left = jnp.pad(1 - w, [(0, 1)])
   w_right = jnp.pad(w, [(1, 0)])
   u = jnp.searchsorted(xp, x, side='right', method='compare_all')
@@ -249,8 +249,8 @@ def interp_sigma_to_pressure(
     ),
 ) -> typing.Pytree:
   """Interpolate 3D fields from sigma to pressure levels."""
-  desired = (
-      pressure_coords.centers[:, np.newaxis, np.newaxis] / surface_pressure
+  desired = jax_numpy_utils.divide(
+      pressure_coords.centers[:, np.newaxis, np.newaxis], surface_pressure
   )
   regrid = lambda x: interpolate_fn(desired, sigma_coords.centers, x)
   return pytree_utils.tree_map_over_nonscalars(regrid, fields)
@@ -359,7 +359,8 @@ def conservative_regrid_weights(
   weights = _interval_overlap(source_bounds, target_bounds)
   # jnp.nan_to_num is needed above high topography as sometimes the layer
   # thickness is 0
-  weights = jnp.nan_to_num(weights / jnp.sum(weights, axis=1, keepdims=True))
+  total = jnp.sum(weights, axis=1, keepdims=True)
+  weights = jnp.nan_to_num(jax_numpy_utils.divide(weights, total))
   assert weights.shape == (target_bounds.size - 1, source_bounds.size - 1)
   return weights
 

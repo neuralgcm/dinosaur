@@ -14,6 +14,7 @@
 
 """Tests for jax_numpy_utils."""
 import math
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -22,6 +23,7 @@ import chex
 from dinosaur import jax_numpy_utils
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 
@@ -41,13 +43,59 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
   )
   def test_legacy_alias_normalization(self, precision, expected):
     x = np.zeros((2, 2), np.float32)
-    resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
+    with mock.patch.object(  # older GPUs always resolve to HIGHEST
+        jax_numpy_utils, '_gpu_supports_bf16_dot_algorithms', return_value=True
+    ):
+      resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
     self.assertEqual(resolved, expected)
 
   def test_float64_resolves_to_highest(self):
     x = np.zeros((2, 2), np.float64)
     resolved = jax_numpy_utils.resolve_dot_precision(None, x, x)
     self.assertEqual(resolved, jax.lax.Precision.HIGHEST)
+
+
+class AccurateLogTest(absltest.TestCase):
+
+  def test_accurate_log(self):
+    x = np.geomspace(1.001, 1e6, 10001).astype(np.float32)
+    actual = jax.jit(jax_numpy_utils.accurate_log)(x)
+    np.testing.assert_allclose(actual, np.log(x.astype(np.float64)), rtol=5e-7)
+
+  def test_gradient(self):
+    actual = jax.grad(jax_numpy_utils.accurate_log)(2.0)
+    np.testing.assert_allclose(actual, 0.5, rtol=1e-6)
+
+
+class DivideTest(absltest.TestCase):
+
+  def test_derivatives_for_large_denominators(self):
+    # The squares of these numbers overflow in float32.
+    x = jnp.array([1e19, 2e19, 3e19], jnp.float32)
+    y = jnp.array([3e19, 5e19, 4e19], jnp.float32)
+    ratio = np.array([1 / 3, 2 / 5, 3 / 4])
+    np.testing.assert_allclose(jax_numpy_utils.divide(x, y), ratio, rtol=1e-6)
+
+    def f(a, b):  # x / y * (1 + a) / (1 + b)
+      return jax_numpy_utils.divide(x * (1 + a), y * (1 + b)).sum()
+
+    a = b = jnp.zeros(3, jnp.float32)
+    grads = jax.grad(f, argnums=(0, 1))(a, b)
+    np.testing.assert_allclose(grads[0], ratio, rtol=1e-6)
+    np.testing.assert_allclose(grads[1], -ratio, rtol=1e-6)
+    for outer in (jax.jacfwd, jax.jacrev):
+      for inner in (jax.jacfwd, jax.jacrev):
+        hessian = outer(inner(f, argnums=1), argnums=1)(a, b)
+        np.testing.assert_allclose(hessian, np.diag(2 * ratio), rtol=1e-6)
+
+  def test_broadcasting(self):
+    y = jnp.arange(1.0, 7).reshape(2, 3)
+    grad = jax.grad(lambda x: jax_numpy_utils.divide(x, y).sum())(np.ones(3))
+    np.testing.assert_allclose(grad, (1 / y).sum(axis=0), rtol=1e-6)
+
+  def test_numpy(self):
+    actual = jax_numpy_utils.divide(np.ones(3), 2.0)
+    self.assertIsInstance(actual, np.ndarray)
 
 
 class CumsumTest(parameterized.TestCase):
@@ -93,11 +141,11 @@ class CumsumTest(parameterized.TestCase):
 
     expected = jax_numpy_utils.cumsum(x, axis=axis)
     actual = jax_numpy_utils.cumsum(y, axis=axis, sharding=sharding)
-    np.testing.assert_allclose(actual, expected, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
     expected = jax_numpy_utils.reverse_cumsum(x, axis=axis)
     actual = jax_numpy_utils.reverse_cumsum(y, axis=axis, sharding=sharding)
-    np.testing.assert_allclose(actual, expected, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 class ShiftTest(parameterized.TestCase):

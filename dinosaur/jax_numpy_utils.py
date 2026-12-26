@@ -132,6 +132,47 @@ def resolve_dot_precision(
   return precision
 
 
+def accurate_log(x: jax.Array) -> jax.Array:
+  """Natural log to full precision on every platform.
+
+  The default float32 log on TPU has relative errors of up to 3e-4.
+  """
+  return lax.log(x, accuracy=lax.AccuracyMode.HIGHEST)
+
+
+@jax.custom_jvp
+def _divide(x, y):
+  return x / y
+
+
+@_divide.defjvp
+def _divide_jvp(primals, tangents):
+  x, y = primals
+  dx, dy = tangents
+  ratio = _divide(x, y)
+  # Dividing tangents by `y` would give wrong second derivatives, since JAX
+  # drops the custom rule of functions of tangents in reverse mode.
+  inverse = _divide(1.0, y)
+  return ratio, dx * inverse - ratio * (dy * inverse)
+
+
+def divide(
+    x: jax.typing.ArrayLike, y: jax.typing.ArrayLike
+) -> jax.typing.ArrayLike:
+  """Returns `x / y`, with accurate derivatives also if `y**2` overflows.
+
+  Use this to divide by pressures: in the default units, 1000 hPa is about 3e19,
+  whose square is too large for float32. JAX before 0.12.1 multiplies by
+  `y**-2` in the derivative of `x / y`, which is then zero with respect to `y`:
+  https://github.com/jax-ml/jax/issues/37909
+
+  TODO(shoyer): replace this by `x / y` once Dinosaur requires JAX 0.12.1.
+  """
+  if not isinstance(x, jax.Array) and not isinstance(y, jax.Array):
+    return x / y  # NumPy stays NumPy
+  return _divide(x, y)
+
+
 def precise_einsum(*args, precision: jax.lax.PrecisionLike = None, **kwargs):
   """einsum with a platform-independent explicit precision by default."""
   precision = resolve_dot_precision(precision, *args)
