@@ -87,8 +87,9 @@ DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
 # Default speeds that primitive equations convert to such limits, given the time
-# step and the grid (see `window_shifts`). In forecasts from ERA5 at 2.8 degrees,
-# vertical velocities reach 10 Pa/s in the first hours, and 1 to 3 Pa/s later.
+# step and the grid (see `window_shifts`). In 24 hour forecasts from ERA5 at 1.4
+# degrees, vertical velocities reached 9 Pa/s, or 24 Pa/s in the first hours if
+# surface pressure was not adjusted to the model's orography.
 DEFAULT_MAX_MERIDIONAL_WIND = 150 * units.meter / units.second
 DEFAULT_MAX_PRESSURE_VELOCITY = 10 * units.pascal / units.second
 
