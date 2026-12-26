@@ -328,12 +328,18 @@ def semi_lagrangian_crank_nicolson_rk2(
   old-time-level terms interpolated at departure points and new-time-level
   terms evaluated at arrival points:
 
-    x* = G⁻¹(T_D1[x + β·L(x) + dt·N(x)], α)
+    x* = G⁻¹(T_D1[x + β·(L(x) + N(x))] + α·N(x), α)
     x' = G⁻¹(T_D2[x + β·(L(x) + N(x))] + α·N(x*), α)
 
   where `T_D` denotes transport along trajectories, `G⁻¹(·, η) =
   (1 - η·L)⁻¹` is the implicit inverse, `α = (1/2 + ε)·dt` and
   `β = (1/2 - ε)·dt`.
+
+  The predictor averages `N(x)` over the two ends of the trajectory, as the
+  corrector does. Taking all of it from the departure point is also second order
+  for small steps, but much less accurate if a stationary forcing, such as the
+  pressure gradient over mountains, balances fast implicit terms: errors of
+  forecasts from ERA5 were 6 times larger with steps of 15 to 60 minutes.
 
   With zero velocities (`T_D` the identity) and ε = 0 this reduces exactly
   to `crank_nicolson_rk2`. Unlike the extrapolation-based two-time-level
@@ -403,23 +409,23 @@ def _semi_lagrangian_rk2_from_first_stage(
       x0: PyTreeState, n0: PyTreeState, v0: typing.Pytree, departure1: Any
   ) -> PyTreeState:
     l0 = equation.implicit_terms(x0)
-    bracket1 = tree_map(lambda x, l, n: x + β * l + dt * n, x0, l0, n0)
+    bracket = tree_map(lambda x, l, n: x + β * (l + n), x0, l0, n0)
     transported1 = (
         equation.semi_lagrangian_transport(
-            bracket1, departure1, predictor_stage=True
+            bracket, departure1, predictor_stage=True
         )
         if supports_predictor_stage
-        else equation.semi_lagrangian_transport(bracket1, departure1)
+        else equation.semi_lagrangian_transport(bracket, departure1)
     )
-    x_star = equation.implicit_inverse(transported1, α)
+    combined1 = tree_map(lambda t, n: t + α * n, transported1, n0)
+    x_star = equation.implicit_inverse(combined1, α)
 
     # Stage 2 (corrector): time-centered trajectories and trapezoidal update.
     n_star, v_star = equation.nonadvective_terms_and_velocities(x_star)
     v_mid = tree_map(lambda a, b: 0.5 * (a + b), v0, v_star)
     guess = departure1 if warm_start_corrector else None
     departure2 = equation.departure_points(v_mid, dt, initial_guess=guess)
-    bracket2 = tree_map(lambda x, l, n: x + β * (l + n), x0, l0, n0)
-    transported = equation.semi_lagrangian_transport(bracket2, departure2)
+    transported = equation.semi_lagrangian_transport(bracket, departure2)
     combined = tree_map(lambda t, n: t + α * n, transported, n_star)
     return equation.implicit_inverse(combined, α)
 
