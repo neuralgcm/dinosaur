@@ -113,9 +113,20 @@ _THINNED_RESOLUTION = 1.5
 # TPU, instead of falling back to 'matmul'. This is very slow: for tests only.
 _INTERPRET = False
 
-# On-chip memory of one kernel call: the default limit on TPU v5e. Channels that
-# do not fit are interpolated in turn.
-_SCRATCH_BYTES = 2**24
+# On-chip memory (VMEM) of one kernel call, by kind of TPU. Other kinds get the
+# compiler's default limit. Channels that do not fit are interpolated in turn,
+# each call computing the stencils again, so more memory is faster.
+_DEFAULT_SCRATCH_BYTES = 2**24
+_SCRATCH_BYTES_BY_DEVICE = {
+    'TPU v5 lite': 100 * 2**20,  # Of 128 MiB.
+    'TPU v6 lite': 100 * 2**20,
+}
+
+# Overrides the above if not None: for tests.
+_SCRATCH_BYTES = None
+
+# Part of the scratch memory that kernels are planned to use.
+_SCRATCH_FRACTION = 0.9
 
 # Number of levels to interpolate in one kernel call, including halos: the first
 # of these for which the scratch memory suffices.
@@ -192,6 +203,16 @@ class _Queries(NamedTuple):
   lon: jax.Array
   lat: jax.Array
   sigma: jax.Array
+
+
+def _scratch_bytes() -> int:
+  """On-chip memory that one kernel call may use."""
+  if _SCRATCH_BYTES is not None:
+    return _SCRATCH_BYTES
+  if jax.default_backend() != 'tpu':
+    return _DEFAULT_SCRATCH_BYTES
+  kind = jax.devices()[0].device_kind
+  return _SCRATCH_BYTES_BY_DEVICE.get(kind, _DEFAULT_SCRATCH_BYTES)
 
 
 def _stencil_size(order: str) -> int:
@@ -1394,7 +1415,10 @@ def _ring_channels(layout: _KernelLayout, adjoint: bool) -> int:
     constant += 3 * scattered + 6 * registers
     spilled = 0
     spilled_per_channel = 2 * layout.window_rows
-  available = _SCRATCH_BYTES // (_SUBLANES * _LANES * 4) - constant - spilled
+  budget = _scratch_bytes()
+  if budget > _DEFAULT_SCRATCH_BYTES:
+    budget = int(_SCRATCH_FRACTION * budget)
+  available = budget // (_SUBLANES * _LANES * 4) - constant - spilled
   return max(available // (per_channel + spilled_per_channel), 0)
 
 
@@ -1492,6 +1516,7 @@ def _call_kernel(
       out_shape=out,
       scratch_shapes=scratch_shapes,
       interpret=interpret,
+      compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_scratch_bytes()),
   )(*(x for x, _ in args))
 
 
@@ -2273,12 +2298,17 @@ def _kernel_queries(
   lat_bounds = lagrange_interpolation.lat_clamp_bounds(
       grid, lat_shift, order, sin_lat.dtype
   )
+  displacement = _lon_displacement(grid, lon, kept_lons, arrival)
+  lat = jnp.clip(
+      lagrange_interpolation.latitude_from_sin(sin_lat),
+      *(jnp.asarray(x)[block.rows] for x in lat_bounds),
+  )
+  # The kernel visits a range of longitudes for many queries at once. One that
+  # is not finite would spoil the others, but a latitude only gives NaN itself.
+  finite = jnp.isfinite(displacement)
   return _Queries(
-      lon=_lon_displacement(grid, lon, kept_lons, arrival),
-      lat=jnp.clip(
-          lagrange_interpolation.latitude_from_sin(sin_lat),
-          *(jnp.asarray(x)[block.rows] for x in lat_bounds),
-      ),
+      lon=jnp.where(finite, displacement, 0),
+      lat=jnp.where(finite, lat, jnp.nan),
       sigma=sigma,
   )
 

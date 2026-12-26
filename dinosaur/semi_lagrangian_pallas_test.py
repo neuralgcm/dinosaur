@@ -24,10 +24,18 @@ import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dinosaur import coordinate_systems
+from dinosaur import hybrid_coordinates
 from dinosaur import lagrange_interpolation
+from dinosaur import primitive_equations
+from dinosaur import primitive_equations_states
+from dinosaur import scales
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_pallas
 from dinosaur import spherical_harmonic
+from dinosaur import time_integration
+from dinosaur import units
+from dinosaur import xarray_utils
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -209,6 +217,90 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     expected = _reference(interpolate, fields, grid, queries, shift)
     actual = interpolate(fields, grid, queries, 'pallas')
     np.testing.assert_allclose(actual, expected, atol=30 * _TOLERANCE)
+
+  @parameterized.parameters(np.nan, np.inf)
+  def test_longitude_that_is_not_finite(self, value):
+    grid = _grid(64, 32)
+    fields, (lon, *others), nodes = _setup(grid, 8, 1)
+
+    @jax.jit
+    def interpolate(lon):
+      return semi_lagrangian.interpolate_3d(
+          fields,
+          grid,
+          lon,
+          *others,
+          nodes,
+          order='cubic',
+          method='pallas',
+          max_lat_shift=2,
+          max_vertical_shift=2,
+      )
+
+    # Only this one output is affected.
+    point = (3, 5, 16)
+    expected = interpolate(lon).at[(0, *point)].set(np.nan)
+    actual = interpolate(lon.at[point].set(value))
+    np.testing.assert_array_equal(actual, expected)
+
+  @parameterized.parameters(dict(), dict(tpu_only=True, shift=6))
+  def test_primitive_equations_step(self, shift=2, tpu_only=False):
+    if tpu_only and jax.default_backend() != 'tpu':
+      self.skipTest('compiles slowly for the interpreter')
+    layers = 8
+    physics_specs = units.SimUnits.from_si()
+    coords = coordinate_systems.CoordinateSystem(
+        spherical_harmonic.Grid.T21(),
+        hybrid_coordinates.HybridCoordinates.analytic_levels(layers),
+    )
+    state_fn, features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state = state_fn()
+    state += primitive_equations_states.baroclinic_perturbation_jw(
+        coords, physics_specs
+    )
+    state.tracers = {'q': 1e-3 * state.temperature_variation}
+    state = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), state)
+    dt = float(physics_specs.nondimensionalize(1 * scales.units.hour))
+
+    def step_and_gradient(method):
+      equation = primitive_equations.SemiLagrangianPrimitiveEquationsHybrid(
+          features[xarray_utils.REF_TEMP_KEY],
+          primitive_equations.truncated_modal_orography(
+              features[xarray_utils.OROGRAPHY], coords
+          ),
+          coords,
+          physics_specs,
+          interpolation_method=method,
+          max_lat_shift=shift,
+          max_vertical_shift=shift,
+          monotone_tracers=True,
+      )
+      step = time_integration.semi_lagrangian_crank_nicolson_rk2(equation, dt)
+
+      @jax.jit
+      def function(state):
+        out, vjp = jax.vjp(step, state)
+        return out, vjp(out)[0]
+
+      return function(state)
+
+    # Differences are due to the thinned polar rows. Gradients of single values
+    # are more sensitive to that.
+    expected = step_and_gradient('gather')
+    actual = step_and_gradient('pallas')
+    for a, b, tolerance in zip(actual, expected, (1e-3, 3e-2)):
+      # The winds, whose divergence is small, set the scale of both.
+      winds = jnp.abs(b.vorticity).max()
+      scale = jax.tree.map(lambda x: jnp.abs(x).max(), b)
+      scale = scale.replace(divergence=winds)
+      jax.tree.map(
+          lambda x, y, z: np.testing.assert_allclose(x, y, atol=tolerance * z),  # pylint: disable=cell-var-from-loop
+          a,
+          b,
+          scale,
+      )
 
   @parameterized.named_parameters(
       # Many queries are clamped, in every direction.
