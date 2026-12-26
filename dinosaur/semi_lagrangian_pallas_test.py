@@ -111,6 +111,8 @@ def set_up_kernel(test):
   test.enter_context(
       mock.patch.object(semi_lagrangian_pallas, '_INTERPRET', True)
   )
+  # Other test modules enable float64 for the whole process when imported.
+  test.enter_context(jax.enable_x64(False))
   # Falling back to 'matmul' is an error, unless a test expects the warning.
   test.enter_context(warnings.catch_warnings())
   warnings.filterwarnings('error', "method='matmul' is used")
