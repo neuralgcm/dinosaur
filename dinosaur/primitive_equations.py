@@ -2908,9 +2908,11 @@ def _get_vertical_discretization_coeffs(
   safe_p_k_minus_half = jnp.maximum(p_k_minus_half, 1e-6 * p_surface)
   safe_p_k_plus_half = jnp.maximum(p_k_plus_half, 1e-6 * p_surface)
   log_p_interface_ratio = jax_numpy_utils.accurate_log(
-      safe_p_k_plus_half / safe_p_k_minus_half
+      jax_numpy_utils.divide(safe_p_k_plus_half, safe_p_k_minus_half)
   )
-  alpha_k = 1 - (p_k_minus_half / dp_ref) * log_p_interface_ratio
+  alpha_k = (
+      1 - jax_numpy_utils.divide(p_k_minus_half, dp_ref) * log_p_interface_ratio
+  )
   return alpha_k, log_p_interface_ratio
 
 
@@ -3285,7 +3287,11 @@ def _get_pgf_lps_coefficient(
   # Avoid division by zero for empty layers
   dp = jnp.maximum(dp, 1e-6 * surface_pressure)
   vertical_weight_psg = log_p_interface_ratio * b_minus + alpha_k * db
-  return (R * temperature / dp) * vertical_weight_psg * surface_pressure
+  return (
+      jax_numpy_utils.divide(R * temperature, dp)
+      * vertical_weight_psg
+      * surface_pressure
+  )
 
 
 def _get_implicit_lps_coefficient(
@@ -3402,7 +3408,7 @@ def hybrid_vertical_advection(
   flux_sum = lax.slice_in_dim(
       flux_padded, 1, None, axis=axis
   ) + lax.slice_in_dim(flux_padded, 0, -1, axis=axis)
-  return -0.5 * flux_sum / pressure_thickness
+  return jax_numpy_utils.divide(-0.5 * flux_sum, pressure_thickness)
 
 
 @dataclasses.dataclass
@@ -3684,20 +3690,17 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     #   (ω/p)_k = (v·∇ln p)_k
     #             - (ln(p_{k+½}/p_{k-½}) Σ_{j<k} Dᵐ_j + α_k Dᵐ_k) / Δp_k
     vertical_weight = log_p_ratio * b_boundaries[:-1] + alpha * db
-    v_dot_grad_ln_p = (
-        aux_state.u_dot_grad_log_sp
-        * nodal_surface_pressure
-        * vertical_weight
-        / dp
+    v_dot_grad_ln_p = jax_numpy_utils.divide(
+        aux_state.u_dot_grad_log_sp * nodal_surface_pressure * vertical_weight,
+        dp,
     )
     mass_divergence = aux_state.mass_divergence
     cumulative = jax_numpy_utils.cumsum(
         mass_divergence, axis=0, sharding=self.coords.dycore_sharding
     )
-    omega_over_p = (
-        v_dot_grad_ln_p
-        - (log_p_ratio * (cumulative - mass_divergence) + alpha * mass_divergence)
-        / dp
+    omega_over_p = v_dot_grad_ln_p - jax_numpy_utils.divide(
+        log_p_ratio * (cumulative - mass_divergence) + alpha * mass_divergence,
+        dp,
     )
     temperature = self.T_ref + aux_state.temperature_variation
     if self.humidity_key is not None:
@@ -3768,10 +3771,11 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     delta_b = levels.sigma_thickness[:, np.newaxis, np.newaxis]
     if include_linearization_residual:
       # Linearization error from the divergence term is treated explicitly
+      inverse_pressure = jax_numpy_utils.divide(1.0, nodal_surface_pressure)
       div_a_term = jnp.sum(
           aux_state.divergence
           * delta_a
-          * (1 / nodal_surface_pressure - 1 / self.p_s_ref),
+          * (inverse_pressure - 1 / self.p_s_ref),
           axis=0,
       )
     else:
@@ -4126,8 +4130,8 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     node_centers = self._reference_vertical_nodes.centers
     delta_nodes = np.diff(node_centers)[:, np.newaxis, np.newaxis]
     delta_pressure = pressure_centers[1:] - pressure_centers[:-1]
-    interior_rate = (
-        aux_state.mass_flux_full[1:-1] * delta_nodes / delta_pressure
+    interior_rate = jax_numpy_utils.divide(
+        aux_state.mass_flux_full[1:-1] * delta_nodes, delta_pressure
     )
     sigma_dot = jnp.pad(interior_rate, [(1, 1), (0, 0), (0, 0)])
     # ΔB weights sum to one, so this is the mean wind whose product with

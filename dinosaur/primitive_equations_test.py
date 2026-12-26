@@ -3006,6 +3006,43 @@ class PrimitiveEquationsHybridTest(parameterized.TestCase):
         rtol=1e-3,
     )
 
+  def test_gradients_do_not_depend_on_mass_unit(self):
+    # In the default units, squares of pressures overflow in float32.
+    def gradient(scale):
+      physics_specs = units.SimUnits.from_si(scale=scale)
+      coords = coordinate_systems.CoordinateSystem(
+          spherical_harmonic.Grid.T21(),
+          hybrid_coordinates.HybridCoordinates.analytic_levels(
+              8, sigma_exponent=1.5, stretch_exponent=0.5
+          ),
+      )
+      state_fn, features = primitive_equations_states.steady_state_jw(
+          coords, physics_specs
+      )
+      state = state_fn()
+      state += primitive_equations_states.baroclinic_perturbation_jw(
+          coords, physics_specs
+      )
+      state = state.replace(divergence=0.2 * state.vorticity)
+      state = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), state)
+      equation = primitive_equations.PrimitiveEquationsHybrid(
+          features[xarray_utils.REF_TEMP_KEY],
+          primitive_equations.truncated_modal_orography(
+              features[xarray_utils.OROGRAPHY], coords
+          ),
+          coords,
+          physics_specs,
+      )
+      tendency, vjp = jax.vjp(equation.explicit_terms, state)
+      return vjp(tendency)[0].log_surface_pressure
+
+    expected = gradient(scales.ATMOSPHERIC_SCALE)
+    actual = gradient(scales.DEFAULT_SCALE)
+    self.assertGreater(np.abs(expected).max(), 0)
+    np.testing.assert_allclose(
+        actual, expected, atol=1e-3 * np.abs(expected).max()
+    )
+
   @parameterized.parameters(
       dict(scale=scales.DEFAULT_SCALE),
       dict(scale=scales.ATMOSPHERIC_SCALE),
