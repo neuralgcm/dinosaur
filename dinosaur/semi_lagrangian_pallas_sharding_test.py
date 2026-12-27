@@ -97,9 +97,9 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       self.skipTest(f'needs {_NUM_DEVICES} devices')
     semi_lagrangian_pallas_test.set_up_kernel(self)
 
-  def _assert_close(self, actual, expected):
+  def _assert_close(self, actual, expected, rtol=1e-5):
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
-      np.testing.assert_allclose(a, b, atol=1e-5 * np.abs(b).max())
+      np.testing.assert_allclose(a, b, atol=rtol * np.abs(b).max())
 
   def test_values_and_gradients(self):
     grid = semi_lagrangian_pallas_test._grid(32, 16)
@@ -107,7 +107,9 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
     for z, x, y in ((1, 1, 2), (2, 1, 1), (1, 2, 1)):
       with self.subTest(f'{z=}, {x=}, {y=}'):
         actual = _values_and_gradients(_sharded(grid, z, x, y), 16)
-        self._assert_close(actual, expected)
+        # Rounding depends on the CPU: gradients with respect to latitude
+        # differ by 2e-5 with AVX2.
+        self._assert_close(actual, expected, rtol=5e-5)
 
   @parameterized.parameters(
       dict(z=2, x=2, y=2, order='cubic', limited=True),
