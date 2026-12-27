@@ -123,7 +123,8 @@ _SCRATCH_FRACTION = 0.9
 # of these for which the scratch memory suffices.
 _SLAB_LEVELS = (56, 40, 32, 24, 16)
 
-# Number of registers of queries for which stencils are computed at a time.
+# Largest number of registers of queries for which stencils are computed at a
+# time, unless a level needs more.
 _BATCH = 16
 
 # Assumed costs of a step, and of preparing and reading a register of a source,
@@ -448,6 +449,16 @@ class _Lift:
   @property
   def registers(self) -> int:
     return self.m * self.p
+
+  @property
+  def batch_levels(self) -> int:
+    """How many `m` stencils are computed for at a time: a divisor of `m`."""
+    limit = max(1, _BATCH // self.p)
+    return max(n for n in range(1, limit + 1) if self.m % n == 0)
+
+  @property
+  def batch_registers(self) -> int:
+    return self.batch_levels * self.p
 
   def level_order(self, num_levels: int) -> np.ndarray:
     """Which of `num_levels` levels is at every [sublane, m].
@@ -1164,7 +1175,7 @@ def _make_kernels(layout: _KernelLayout):
   num_axes = 2 + len(sources)  # Longitude, latitude, and levels per source.
 
   def stencil_stride(stencils):
-    num_stencils = min(lift.registers, _BATCH) * num_axes
+    num_stencils = lift.batch_registers * num_axes
     return stencils.shape[0] // (num_stencils * _SUBLANES)
 
   def store_stencil(refs, index, start, cell, weights, derivatives=()):
@@ -1308,18 +1319,26 @@ def _make_kernels(layout: _KernelLayout):
   def visit_registers(step, refs, visit, with_derivatives=False):
     """Calls `visit(v, g, refs, position)` for every register and source."""
 
-    # Loops compile several times faster than unrolled code, whose size grows
-    # with the number of levels, and run almost as fast.
-    def visit_batch(batch, _):
-      first = batch * _BATCH
-      count = jnp.minimum(_BATCH, lift.registers - first)
+    # Unrolling these loops makes a step 1% faster, but its gradient takes
+    # almost three times as long to compile. Loops with a traced length would
+    # double the size of the code.
+    def loop(length, body):
+      if length == 1:
+        body(0)
+      else:
+        lax.fori_loop(0, length, lambda n, _: body(n), None)
 
-      def prepare(n, _):
-        m = _divide_column(first + n, num_p)
-        compute_stencils(refs, first + n, m, n * num_axes, with_derivatives)
+    def visit_batch(batch):
+      first = batch * lift.batch_levels
 
-      def run(n, _):
-        v = first + n
+      def prepare(n):
+        m = first + n
+        for p in range(num_p):  # Unrolled, since the code is short.
+          index = (n * num_p + p) * num_axes
+          compute_stencils(refs, m * num_p + p, m, index, with_derivatives)
+
+      def run(n):
+        v = first * num_p + n
         m = _divide_column(v, num_p)
         visit_register(
             step,
@@ -1330,11 +1349,10 @@ def _make_kernels(layout: _KernelLayout):
             functools.partial(visit, v),
         )
 
-      lax.fori_loop(0, count, prepare, None)
-      lax.fori_loop(0, count, run, None)
+      loop(lift.batch_levels, prepare)
+      loop(lift.batch_registers, run)
 
-    num_batches = -(-lift.registers // _BATCH)
-    lax.fori_loop(0, num_batches, visit_batch, None)
+    loop(lift.m // lift.batch_levels, visit_batch)
 
   def is_filling(step):
     """Whether the window of an arrival row is still incomplete."""
@@ -1456,7 +1474,7 @@ def _scattered_registers(layout: _KernelLayout) -> tuple[int, int, int]:
 
 def _stencil_registers(layout: _KernelLayout, adjoint: bool) -> int:
   """Registers to store the stencils of a batch of registers of queries."""
-  num_stencils = min(layout.lift.registers, _BATCH) * (2 + len(layout.sources))
+  num_stencils = layout.lift.batch_registers * (2 + len(layout.sources))
   return num_stencils * (
       _ADJOINT_STENCIL_REGISTERS if adjoint else _STENCIL_REGISTERS
   )
@@ -1544,7 +1562,7 @@ def _call_kernel(
   with_derivatives = out_ct is not None or tangents is not None
   scratch = lambda n: pltpu.VMEM((n * _SUBLANES, _LANES), jnp.float32)
   ring = scratch(layout.ring_registers(channels))
-  num_stencils = min(lift.registers, _BATCH) * (2 + len(layout.sources))
+  num_stencils = lift.batch_registers * (2 + len(layout.sources))
   scratch_shapes = [
       ring,
       scratch(_stencil_registers(layout, with_derivatives)),
