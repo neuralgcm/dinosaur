@@ -53,12 +53,16 @@ def _sharded(grid, z, x, y):
   )
 
 
-def _interpolate(fields, grid, *queries, levels, order='cubic', limited=False):
+def _interpolate(
+    fields, grid, lon, sin_lat, sigma, *, levels, order='cubic', limited=False
+):
   nodes, _ = semi_lagrangian_pallas_test._nodes(levels)
   return semi_lagrangian.interpolate_3d(
       fields,
       grid,
-      *queries,
+      lon,
+      sin_lat,
+      sigma,
       nodes,
       order=order,
       vertical_order=order,
@@ -149,6 +153,39 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
         expected = _values_and_gradients(grid, 16)
     sharing.assert_not_called()
     self._assert_close(shared, expected, rtol=5e-5)
+
+  @parameterized.parameters((16, True), (24, False))
+  def test_shares_polar_rows_of_one_slab(self, levels, expected):
+    grid = _sharded(semi_lagrangian_pallas_test._grid(32, 16), 1, 1, 4)
+    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+        grid, levels, 1, cells=1.5
+    )
+    share = semi_lagrangian_pallas._interpolate_sharing_poles
+    with mock.patch.object(semi_lagrangian_pallas, '_SLAB_LEVELS', (16,)):
+      with mock.patch.object(
+          semi_lagrangian_pallas, '_interpolate_sharing_poles', wraps=share
+      ) as sharing:
+        jax.eval_shape(
+            functools.partial(_interpolate, grid=grid, levels=levels),
+            fields,
+            **dict(zip(('lon', 'sin_lat', 'sigma'), queries)),
+        )
+    self.assertEqual(sharing.called, expected)
+
+  def test_window_shifts_ignore_padding(self):
+    grid = spherical_harmonic.Grid.TL159(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
+    mesh = _sharded(grid, 1, 1, 8).spmd_mesh
+    padded = dataclasses.replace(grid, spmd_mesh=mesh)
+    self.assertGreater(padded.nodal_shape[-1], grid.nodal_shape[-1])
+    centers = (np.arange(8) + 0.5) / 8
+    shifts = [
+        semi_lagrangian.window_shifts(g, centers, 1.0, 0.025, 0.01)
+        for g in (grid, padded)
+    ]
+    self.assertGreater(shifts[0].lat, 1)
+    self.assertEqual(*shifts)
 
   @parameterized.parameters(
       dict(z=2, x=2, y=2, levels=1), dict(z=2, x=1, y=4, levels=4)

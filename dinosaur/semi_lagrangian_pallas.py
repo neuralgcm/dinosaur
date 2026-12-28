@@ -2640,20 +2640,22 @@ def _interpolate_shard(
 
   block = _Block(rows, levels, row_origin=-lat_halo)
   kwargs = dict(order=order, lat_shift=lat_shift, level_shift=level_shift)
-  y_shards = mesh.shape['y']
+  sources = make_sources(extended)
   if (
-      y_shards > 2  # With two shards, each has a pole.
+      mesh.shape['y'] > 2  # With two shards, each has a pole.
       and x_shards == z_shards == 1
       and level_shift is not None
       and num_rows >= _SHARED_POLAR_ROWS > 0
-      and num_rows * y_shards == grid.latitude_nodes  # no padding
+      # Slabs would have other registers than the ones that shards take.
+      and _slab_levels(
+          sources, num_levels, grid, order, lat_shift, level_shift
+      )
+      == num_levels
   ):
     return _interpolate_sharing_poles(
         extended, queries, make_sources, grid, block, lat_halo, **kwargs
     )
-  results = _interpolate_slabs(
-      make_sources(extended), grid, *queries, block, **kwargs
-  )
+  results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
   results = [r[:, level_halo : level_halo + num_levels] for r in results]
   if x_shards > 1:
     start = lax.axis_index('x') * num_lons

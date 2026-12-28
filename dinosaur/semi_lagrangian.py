@@ -268,7 +268,8 @@ def window_shifts(
     The limits, at least one cell each.
   """
   dt = abs(dt)
-  spacing = np.diff(np.asarray(grid.latitudes)).min()
+  # Sharded grids can have padding after the last latitude.
+  spacing = np.diff(np.asarray(grid.latitudes)[: grid.latitude_nodes]).min()
   lat = math.ceil(max_meridional_wind * dt / grid.radius / spacing - 1e-6)
   centers = np.asarray(centers, dtype=np.float64)
   profile = np.minimum(1, np.minimum(centers / 0.3, (1 - centers) / 0.1))
