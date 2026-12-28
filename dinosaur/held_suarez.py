@@ -24,6 +24,7 @@ This test case is based on
 import dataclasses
 from dinosaur import coordinate_systems
 from dinosaur import hybrid_coordinates
+from dinosaur import jax_numpy_utils
 from dinosaur import primitive_equations
 from dinosaur import scales
 from dinosaur import time_integration
@@ -242,7 +243,7 @@ class HeldSuarezForcingHybrid(time_integration.ExplicitODE):
 
     # Here we use effective sigma, to match implementation of Held-Suarez for
     # Sigma cordinates. This effectively results in varying sigma values.
-    sigma = pressure / nodal_surface_pressure
+    sigma = jax_numpy_utils.divide(pressure, nodal_surface_pressure)
 
     # Rayleigh damping term, kv, is now a 3D field.
     kv_coeff = self.kf * jnp.maximum(

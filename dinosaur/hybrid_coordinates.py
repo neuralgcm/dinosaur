@@ -626,7 +626,8 @@ class HybridCoordinates:
     Returns:
       Array with shape `(layers + 1,)`.
     """
-    return self.a_boundaries / surface_pressure + self.b_boundaries
+    a_over_p = jax_numpy_utils.divide(self.a_boundaries, surface_pressure)
+    return a_over_p + self.b_boundaries
 
   def get_sigma_centers(self, surface_pressure: typing.Numeric) -> typing.Array:
     """Returns centers of sigma levels for a given surface pressure.

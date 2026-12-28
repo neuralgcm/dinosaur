@@ -365,6 +365,19 @@ class ScalarSemiLagrangianODE(
     return state
 
 
+class FastWaveODE(ScalarSemiLagrangianODE):
+  """A wave, `dx/dt = 1.1j * x`, with an implicit part that is too slow."""
+
+  def nonadvective_terms(self, state):
+    return 0.1j * state
+
+  def implicit_terms(self, state):
+    return 1j * state
+
+  def implicit_inverse(self, state, step_size):
+    return state / (1 - 1j * step_size)
+
+
 class LegacyTransportODE(ScalarSemiLagrangianODE):
   """Overrides transport with the original `(state, departure)` signature."""
 
@@ -404,6 +417,19 @@ class SemiLagrangianProtocolTest(absltest.TestCase):
     eq.pair_calls = 0
     time_integration.semi_lagrangian_settls(eq, 0.1)(carry)
     self.assertEqual(eq.pair_calls, 1)
+
+  def test_settls_implicit_factor_stabilizes_fast_waves(self):
+    eq = FastWaveODE()
+    dt = 10.0
+
+    def amplitude(num_steps, **kwargs):
+      step = time_integration.semi_lagrangian_settls(eq, dt, **kwargs)
+      init = time_integration.semi_lagrangian_settls_init(eq, dt, **kwargs)
+      carry = init(jnp.ones(1, dtype=jnp.complex64))
+      return abs(time_integration.repeated(step, num_steps)(carry)[0].item())
+
+    self.assertGreater(amplitude(50, implicit_factor=1), 1e3)
+    self.assertLess(amplitude(50), 2)
 
   def test_predictor_stage_is_flagged_only_for_the_predictor(self):
     eq = ScalarSemiLagrangianODE()
