@@ -76,8 +76,7 @@ Array = typing.Array
 InterpolationMethod = Literal['gather', 'matmul', 'pallas']
 
 # Default limits, in grid cells, on the displacement of a departure point from
-# its arrival point in latitude and in the vertical (see `interpolate_3d`). In
-# forecasts from ERA5, 30 minutes were at most 1.1 latitude cells of 104 km.
+# its arrival point in latitude and in the vertical (see `interpolate_3d`).
 # There is no limit in longitude, where cells get small: next to the poles,
 # displacements reach 40. Primitive equations choose the vertical limit by the
 # number of levels (see `default_max_vertical_shift`), which gives 6 of 32.
@@ -85,10 +84,7 @@ DEFAULT_MAX_LAT_SHIFT = 2
 DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
-# Displacement in σ of the default vertical limit: 10 Pa/s for 30 minutes. This
-# is about twice what was found in forecasts from ERA5 whose surface pressure
-# was adjusted to the model's orography. Without that, vertical velocities
-# reached 24 Pa/s in the first hours. Winds in latitude reached 66 m/s.
+# Displacement in σ of the default vertical limit: 10 Pa/s for 30 minutes.
 _MAX_SIGMA_DISPLACEMENT = 0.18
 
 
