@@ -690,7 +690,8 @@ class FastSphericalHarmonics(SphericalHarmonics):
   shards. Fields should have several levels per device. This is efficient if at
   most one of the 'x' and 'y' axes is sharded; if both are, XLA replicates the
   fields to change their sharding. By default, it is used if only 'y' is
-  sharded, over at least 4 devices: with 2, partial sums are faster.
+  sharded, over at least 4 devices and with at most 32 zonal wavenumbers per
+  device. With fewer devices, partial sums are faster.
   """
 
   spmd_mesh: jax.sharding.Mesh | None = None
@@ -724,7 +725,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
     if self.transpose_levels is None:
       shards = dict(self.spmd_mesh.shape) if self.spmd_mesh is not None else {}
       transpose = (
-          shards.get('y', 1) >= 4
+          shards.get('y', 1) >= max(4, self.longitude_wavenumbers / 32)
           and shards.get('x', 1) == shards.get('z', 1) == 1
       )
       object.__setattr__(self, 'transpose_levels', transpose)
