@@ -52,10 +52,6 @@ einsum = functools.partial(jnp.einsum, precision=jax.lax.Precision.HIGHEST)
 # has one column per node, so this bounds its size.
 ONE_HOT_LOOKUP_MAX_NODES = 512
 
-# Largest 1-D node axis for which comparing with every node is as fast as a
-# binary search on CPU and GPU.
-COMPARE_LOOKUP_MAX_NODES = 64
-
 
 def effective_window_shift(max_shift: int) -> int:
   """Window half-width actually used: a `max_shift` of 0 is treated as 1."""
@@ -426,9 +422,7 @@ def _searchsorted_right_minus_one(
 ) -> jax.Array:
   """`searchsorted(nodes_1d, x, side='right') - 1` without `[..., 1]` tiles."""
   num_nodes = nodes_1d.shape[0]
-  if num_nodes <= COMPARE_LOOKUP_MAX_NODES or (
-      num_nodes <= ONE_HOT_LOOKUP_MAX_NODES and (x.ndim <= 2 or is_tpu)
-  ):
+  if num_nodes <= ONE_HOT_LOOKUP_MAX_NODES and (x.ndim <= 2 or is_tpu):
     return (x[..., jnp.newaxis] >= nodes_1d).sum(axis=-1, dtype=jnp.int32) - 1
   if is_tpu:
     index = jnp.searchsorted(nodes_1d, x, side='right', method='scan')
