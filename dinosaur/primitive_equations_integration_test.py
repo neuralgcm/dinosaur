@@ -785,7 +785,7 @@ class IntegrationTest(parameterized.TestCase):
     reference = jnp.linspace(0, 3, layers)
 
     def function(grid, fields, sigma_dot, reference, queries):
-      no_padding = tuple(slice(n) for n in fields.shape[-2:])
+      no_padding = (..., *(slice(n) for n in fields.shape[-2:]))
 
       def pad(x):
         padding = ((0, n) for n in grid.nodal_padding)
@@ -820,7 +820,7 @@ class IntegrationTest(parameterized.TestCase):
           grid, limiter='quasi_monotone', method='gather', max_lat_shift=shift
       )(fields[0], *queries[:2])
       return jax.tree.map(
-          lambda x: x[..., *no_padding], (mixed, midpoint, horizontal)
+          lambda x: x[no_padding], (mixed, midpoint, horizontal)
       )
 
     @functools.partial(jax.jit, static_argnums=0)
