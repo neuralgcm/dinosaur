@@ -361,13 +361,70 @@ class GatherDerivativesTest(parameterized.TestCase):
       changed = np.abs(unlimited - expected[0][0])[limited_start:] > 1e-3
       self.assertGreater(changed.mean(), 0.05)
 
+  @parameterized.parameters(
+      dict(spread=0.0),
+      dict(spread=0.3),
+      dict(spread=1.0),
+      dict(spread=1.0, order='linear'),
+      dict(spread=1.0, num_queries=100),
+      dict(spread=1.0, num_levels=3),
+  )
+  def test_transpose_matches_scatter(
+      self, spread, order='cubic', num_queries=5000, num_levels=4
+  ):
+    """Checks queries of which all, many or few share cells."""
+    grid = spherical_harmonic.Grid.T21()
+    nodes = sigma_coordinates.SigmaCoordinates.equidistant(num_levels).centers
+    rng = np.random.default_rng(0)
+    # A seam in longitude, a pole and the lowest level are inside the cloud.
+    x, y, z = spread * rng.uniform(-1, 1, size=(3, num_queries))
+    lon = jnp.asarray(np.pi * x % (2 * np.pi), jnp.float32)
+    sin_lat = jnp.asarray(1 - np.abs(2 * y), jnp.float32)
+    sigma = jnp.asarray(1 - np.abs(z), jnp.float32)
+    fields_shape = (3, num_levels, *grid.nodal_shape)
+    fields = jnp.asarray(rng.normal(size=fields_shape), jnp.float32)
+
+    def loss(fields, lon, sin_lat, sigma):
+      outputs = lagrange_interpolation.interpolate_3d_gather(
+          fields,
+          grid,
+          lon,
+          sin_lat,
+          sigma,
+          nodes,
+          order=order,
+          limiter='quasi_monotone',
+          vertical_order=order,
+          limiter_bound_reference=None,
+          limited_channel_start=1,
+          trilinear_channel_start=1,
+      )
+      return sum((x**2).sum() for x in outputs)
+
+    def squared_gradient(*args):
+      gradient = jax.grad(loss, argnums=(0, 1, 2, 3))(*args)
+      return sum((x**2).sum() for x in gradient)
+
+    args = (fields, lon, sin_lat, sigma)
+    derivatives = lambda *args: (
+        jax.grad(loss, argnums=(0, 1, 2, 3))(*args),
+        jax.grad(squared_gradient)(*args),
+    )
+    actual = jax.jit(lambda *args: derivatives(*args))(*args)
+    with mock.patch.object(
+        lagrange_interpolation, '_box_sums', lagrange_interpolation._direct_sums
+    ):
+      expected = jax.jit(lambda *args: derivatives(*args))(*args)
+    # Thousands of numbers are added to a point, which causes rounding errors.
+    self._assert_gradients_close(actual, expected, atol=5e-4)
+
   def _batch_problem(self, batch_shape):
     grid = spherical_harmonic.Grid.T21()
-    nodes = sigma_coordinates.SigmaCoordinates.equidistant(8).centers
-    lon, sin_lat = _queries(grid, (*batch_shape, 40), seed=0)
+    nodes = sigma_coordinates.SigmaCoordinates.equidistant(4).centers
+    lon, sin_lat = _queries(grid, (*batch_shape, 5000), seed=0)
     rng = np.random.default_rng(1)
     sigma = jnp.asarray(rng.uniform(size=lon.shape), jnp.float32)
-    fields_shape = (*batch_shape, 2, 8, *grid.nodal_shape)
+    fields_shape = (*batch_shape, 2, 4, *grid.nodal_shape)
     fields = jnp.asarray(rng.normal(size=fields_shape), jnp.float32)
 
     def loss(fields, lon, sin_lat, sigma):
@@ -388,10 +445,10 @@ class GatherDerivativesTest(parameterized.TestCase):
 
     return loss, (fields, lon, sin_lat, sigma)
 
-  def _assert_gradients_close(self, actual, expected):
+  def _assert_gradients_close(self, actual, expected, atol=1e-5):
     jax.tree_util.tree_map(
         lambda a, e: np.testing.assert_allclose(
-            a, e, atol=1e-5 * (1 + np.abs(e).max())
+            a, e, atol=atol * (1 + np.abs(e).max())
         ),
         actual,
         expected,

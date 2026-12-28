@@ -951,8 +951,9 @@ class _BoxWeights(NamedTuple):
 class _Box(NamedTuple):
   """Position in the flat source array of the stencil points of the queries.
 
-  The index of a point is `level * stride + lon[b] + lat[c]`, `level` being
-  that of the first point plus `a`.
+  The index of a point is `(level + a) * stride + lon[b] + lat[c]`. `lon[b]` is
+  `((column + b) % num_lon) * rows`, and `lat[c]` is `lat[0] + c`. All points
+  are inside of the array, unless it has fewer levels than the stencil.
   """
 
   level: jax.Array
@@ -968,6 +969,7 @@ class _GatherSpec:
   Attributes:
     num_channels: number of channels C.
     stride: number of points of a level in the flat source array.
+    rows: number of latitudes in the source array, including the halo.
     limited_start: first limited channel, or C.
     trilinear_start: first channel with a trilinear companion, or C.
     cell_start: offset of the bracketing cell in the horizontal stencil.
@@ -975,6 +977,7 @@ class _GatherSpec:
 
   num_channels: int
   stride: int
+  rows: int
   limited_start: int
   trilinear_start: int
   cell_start: int
@@ -1114,7 +1117,7 @@ def _box_loop(spec, values, box, weights, d_weights, reference):
   return lax.scan(add_level, init, inputs)[0]
 
 
-def _box_sums(spec, values, box, weights):
+def _direct_sums(spec, values, box, weights):
   """The weighted sums over the stencil, as a linear function of `values`.
 
   All points of a level are read by one gather, whose transpose is one scatter,
@@ -1162,6 +1165,174 @@ def _box_sums(spec, values, box, weights):
   steps = jnp.arange(len(weights.level), dtype=jnp.int32)
   inputs = (steps, jnp.stack(weights.level), w_linear)
   return lax.scan(add_level, init, inputs)[0]
+
+
+# Parts of the queries, each scattered or skipped as a whole. With more parts,
+# fewer places are unused, but each scatter also has a fixed cost.
+_NUM_SCATTER_PARTS = 4
+
+
+@jax.custom_batching.custom_vmap
+def _batch_max(x):
+  """Identity, or the maximum over the batch with `vmap`."""
+  return x
+
+
+@_batch_max.def_vmap
+def _batch_max_vmap(axis_size, in_batched, x):
+  del axis_size, in_batched
+  return _batch_max(jnp.max(x, axis=0)), False
+
+
+def _transpose_sums(spec, num_points, box, weights, sums):
+  """The transpose of `_direct_sums`, with few scatters.
+
+  On GPU, adding to all points of each stencil with scatters is several times
+  slower than reading them. So each point is owned by one of the queries whose
+  stencil starts there, if any. For these queries (about 80% of them in a
+  30-minute step from ERA5 at T126), each point reads what is added to it from
+  the owners of the points at fixed offsets. The remaining queries are packed
+  into `_NUM_SCATTER_PARTS` parts, and those that are not empty use scatters.
+
+  Args:
+    spec: static description.
+    num_points: size of the source array.
+    box: position of the stencils.
+    weights: interpolation weights.
+    sums: 'raw' and, where applicable, 'tri' values.
+
+  Returns:
+    [points, C] values.
+  """
+  num_queries = box.level.size
+  direct = lambda x, *args: _direct_sums(spec, x, *args)
+  values = jnp.zeros((num_points, spec.num_channels), sums['raw'].dtype)
+  if (
+      2 * num_queries < num_points  # too few for reading at all points to pay
+      or num_points < len(weights.level) * spec.stride  # stencils do not fit
+  ):
+    transpose = jax.linear_transpose(lambda x: direct(x, box, weights), values)
+    return transpose(sums)[0]
+
+  first = box.level * spec.stride + box.lon[0] + box.lat[0]
+  query = jnp.arange(num_queries, dtype=first.dtype)
+  owner = jnp.full(num_points, num_queries, first.dtype).at[first].min(query)
+  is_owner = owner[first] == query
+
+  by_point = lambda x: jnp.take(x, owner, axis=0, mode='fill', fill_value=0)
+  owned_sums, w = jax.tree.map(by_point, (sums, weights))
+  point = jnp.arange(num_points, dtype=first.dtype)
+  level, in_level = jnp.divmod(point, spec.stride)
+  column, row = jnp.divmod(in_level, spec.rows)
+
+  def level_sum(name, a, w_level, w_lon, w_lat, start):
+    """Sum over the stencils of which each point is part."""
+    total = 0.0
+    for b, x in enumerate(w_lon, start):
+      for c, y in enumerate(w_lat, start):
+        # Longitudes are periodic.
+        at = point - a * spec.stride - b * spec.rows - c
+        at = jnp.where(column < b, at + spec.stride, at)
+        weight = jnp.where((level >= a) & (row >= c), (x * y * w_level)[at], 0)
+        total = total + owned_sums[name][at] * weight[:, jnp.newaxis]
+    return total
+
+  def add_level(values, inputs):
+    a, w_level, w_linear = inputs
+    values = values + level_sum('raw', a, w_level, w.lon, w.lat, 0)
+    if 'tri' in sums:
+      tri = level_sum(
+          'tri', a, w_linear, w.lon_linear, w.lat_linear, spec.cell_start
+      )
+      values = values.at[:, spec.trilinear_start :].add(tri)
+    return values, None
+
+  steps = jnp.arange(len(w.level), dtype=first.dtype)
+  w_linear = jnp.stack(w.level_linear) if 'tri' in sums else None
+  values, _ = lax.scan(add_level, values, (steps, jnp.stack(w.level), w_linear))
+
+  part_size = -(-num_queries // _NUM_SCATTER_PARTS)
+  end = _NUM_SCATTER_PARTS * part_size
+  position = jnp.where(is_owner, end, jnp.cumsum(~is_owner) - 1)
+  others = jnp.full(end, num_queries, first.dtype)
+  others = others.at[position].set(query, mode='drop')
+  # With a predicate that depends on the batch, all parts would be computed.
+  num_others = _batch_max(num_queries - jnp.sum(is_owner))
+
+  def add_part(values, inputs):
+    start, part = inputs
+
+    def add(values):
+      # Unused places add zeros. They get the stencils of different queries,
+      # because GPUs are very slow at adding to the same point many times.
+      place = start + jnp.arange(part_size, dtype=part.dtype)
+      index = jnp.where(part < num_queries, part, place)
+      part_box, part_weights = jax.tree.map(
+          lambda x: jnp.take(x, index, axis=0, mode='clip'), (box, weights)
+      )
+      part_sums = jax.tree.map(
+          lambda x: jnp.take(x, part, axis=0, mode='fill', fill_value=0), sums
+      )
+      transpose = jax.linear_transpose(
+          lambda x: direct(x, part_box, part_weights), values
+      )
+      return values + transpose(part_sums)[0]
+
+    return lax.cond(start < num_others, add, lambda x: x, values), None
+
+  starts = jnp.arange(0, end, part_size, dtype=first.dtype)
+  parts = others.reshape(_NUM_SCATTER_PARTS, part_size)
+  return lax.scan(add_part, values, (starts, parts))[0]
+
+
+def _box_sums(spec, values, box, weights):
+  """`_direct_sums`, with `_transpose_sums` as its transpose.
+
+  JAX has no function that sets the transpose of a linear map `A` and supports
+  `vmap` and higher derivatives, except for solutions of linear equations. The
+  solution of `x = values, y - A(x) = 0` is `y = A(values)`. Both unknowns are
+  in one array, because JAX before 0.12.1 fails if only one of them has a
+  tangent.
+  """
+  num_channels, num_queries = spec.num_channels, box.level.size
+  num_sums = 2 * num_channels - spec.trilinear_start
+  values_shape = values.shape
+
+  def direct(x):
+    sums = _direct_sums(spec, x, box, weights)
+    names = ('raw', 'tri')[: len(sums)]
+    return jnp.concatenate([sums[name] for name in names], axis=1)
+
+  def as_dict(y):
+    sums = {'raw': y[:, :num_channels]}
+    if num_sums > num_channels:
+      sums['tri'] = y[:, num_channels:]
+    return sums
+
+  def join(x, y):
+    return jnp.concatenate([x.ravel(), y.ravel()])
+
+  def split(xy):
+    x, y = jnp.split(xy, [math.prod(values_shape)])
+    return x.reshape(values_shape), y.reshape(num_queries, num_sums)
+
+  def equations(xy):
+    x, y = split(xy)
+    return join(x, y - direct(x))
+
+  def solve(_, rhs):
+    x, y = split(rhs)
+    return join(x, y + direct(x))
+
+  def transpose_solve(_, rhs):
+    x, y = split(rhs)
+    x = x + _transpose_sums(spec, x.shape[0], box, weights, as_dict(y))
+    return join(x, y)
+
+  values = values.astype(jax.eval_shape(direct, values).dtype)
+  rhs = jnp.pad(values.ravel(), (0, num_queries * num_sums))
+  solution = lax.custom_linear_solve(equations, rhs, solve, transpose_solve)
+  return as_dict(split(solution)[1])
 
 
 def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
@@ -1233,13 +1404,7 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
       shift = shift_at_query(weights, box, reference)
     out, below, above = limit(sums, shift)
     d_coordinates = [d[:, jnp.newaxis] for d in d_coordinates]
-    # The sums are linear, but JAX before 0.10 only transposes scans that come
-    # out of `jax.jvp`. The unused primal output compiles away.
-    _, d_sums = jax.jvp(
-        lambda values: _box_sums(spec, values, box, weights),
-        (values,),
-        (d_values,),
-    )
+    d_sums = _box_sums(spec, d_values, box, weights)
     for name in d_sums:
       d_sums[name] = d_sums[name] + sum(
           d * s for d, s in zip(d_coordinates, sums['d_' + name])
@@ -1317,8 +1482,8 @@ def interpolate_3d_gather(
   all outputs then belong to the clamped queries.
 
   Derivatives do not keep the values read: a custom JVP computes the derivatives
-  with respect to the queries in the same pass, and reads the stencil points of
-  a level with one gather, so that reverse mode has one scatter per level. Where
+  with respect to the queries in the same pass, and reverse mode
+  mostly avoids scatters (see `_transpose_sums`). Where
   the limiter is active, the derivative is that of the bound; if several points
   attain it, that of the first.
 
@@ -1391,6 +1556,7 @@ def interpolate_3d_gather(
   spec = _GatherSpec(
       num_channels=c_total,
       stride=extended.shape[-2] * extended.shape[-1],
+      rows=extended.shape[-1],
       limited_start=max(0, limited_channel_start) if has_lim else c_total,
       trilinear_start=tri_start if has_tri else c_total,
       cell_start=0 if order == 'linear' else 1,
