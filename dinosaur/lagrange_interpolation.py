@@ -1114,27 +1114,54 @@ def _box_loop(spec, values, box, weights, d_weights, reference):
   return lax.scan(add_level, init, inputs)[0]
 
 
-@functools.partial(jax.checkpoint, static_argnums=0)
-def _box_sum(stride, values, box, w_level, w_lon, w_lat):
-  """The weighted sum over the stencil, as a linear function of `values`.
+def _box_sums(spec, values, box, weights):
+  """The weighted sums over the stencil, as a linear function of `values`.
 
-  All points of a level are read by one gather, whose transpose is one scatter.
-  The checkpoint makes the transpose recompute the indices.
+  All points of a level are read by one gather, whose transpose is one scatter,
+  also with trilinear values. The checkpoint makes the transpose recompute the
+  indices of each level, which would take more memory than anything else.
+
+  Returns:
+    'raw' and, where applicable, 'tri' values as in `_box_loop`.
   """
-  index = jnp.stack([x + y for x in box.lon for y in box.lat])
-  weight = jnp.stack([x * y for x in w_lon for y in w_lat])[..., jnp.newaxis]
+  has_tri = spec.trilinear_start < spec.num_channels
+  cell = slice(spec.cell_start, spec.cell_start + 2)
 
+  def outer(op, xs, ys):
+    return jnp.stack([jnp.stack([op(x, y) for y in ys]) for x in xs])
+
+  # Computing these once is faster than in the scatter, for every channel.
+  index = outer(jnp.add, box.lon, box.lat)
+  weight = outer(jnp.multiply, weights.lon, weights.lat)
+  if has_tri:
+    weight_linear = outer(jnp.multiply, weights.lon_linear, weights.lat_linear)
+
+  def weighted_sum(taken, weight, w_level):
+    total = (taken * weight[..., jnp.newaxis]).sum(axis=(0, 1))
+    return total * w_level[..., jnp.newaxis]
+
+  @functools.partial(jax.checkpoint, prevent_cse=False)
   def add_level(total, inputs):
-    a, w = inputs
-    points = (box.level + a) * stride + index
+    a, w_level, w_linear = inputs
+    points = (box.level + a) * spec.stride + index
     taken = jnp.take(values, points, axis=0, mode='clip')
-    return total + (taken * weight).sum(axis=0) * w[..., jnp.newaxis], None
+    out = {'raw': total['raw'] + weighted_sum(taken, weight, w_level)}
+    if has_tri:
+      corners = taken[cell, cell, ..., spec.trilinear_start :]
+      out['tri'] = total['tri'] + weighted_sum(corners, weight_linear, w_linear)
+    return out, None
 
-  w_level = jnp.stack(w_level)
-  dtype = jnp.result_type(values, weight, w_level)
-  init = jnp.zeros((*box.level.shape, values.shape[-1]), dtype)
-  steps = jnp.arange(w_level.shape[0], dtype=jnp.int32)
-  return lax.scan(add_level, init, (steps, w_level))[0]
+  dtype = jnp.result_type(values, *weights.level, *weights.lon, *weights.lat)
+  shape = box.level.shape
+  init = {'raw': jnp.zeros((*shape, spec.num_channels), dtype)}
+  w_linear = None
+  if has_tri:
+    num_trilinear = spec.num_channels - spec.trilinear_start
+    init['tri'] = jnp.zeros((*shape, num_trilinear), dtype)
+    w_linear = jnp.stack(weights.level_linear)
+  steps = jnp.arange(len(weights.level), dtype=jnp.int32)
+  inputs = (steps, jnp.stack(weights.level), w_linear)
+  return lax.scan(add_level, init, inputs)[0]
 
 
 def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
@@ -1145,7 +1172,7 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
     stencil: function from `(coordinates, axes)` to `(box, weights)`. It must
       not close over traced values.
     values: [points, C] source values.
-    coordinates: longitude, sin(latitude) and level coordinate of the queries.
+    coordinates: [queries] longitude, sin(latitude) and level coordinate.
     axes: other arrays the stencil depends on. They can be differentiated too,
       but at the full cost of differentiating the gathers.
     reference: [levels] shift of the limiter bounds, or None.
@@ -1205,23 +1232,19 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
     if has_lim and reference is not None:
       shift = shift_at_query(weights, box, reference)
     out, below, above = limit(sums, shift)
-    d_coordinates = [d.ravel()[:, jnp.newaxis] for d in d_coordinates]
-
-    def tangent(name, values, d_values, box, *weights):
-      # The sum is linear, but JAX before 0.10 only transposes scans that come
-      # out of `jax.jvp`. The unused primal output compiles away.
-      _, from_values = jax.jvp(
-          lambda values: _box_sum(spec.stride, values, box, *weights),
-          (values,),
-          (d_values,),
-      )
-      return from_values + sum(
+    d_coordinates = [d[:, jnp.newaxis] for d in d_coordinates]
+    # The sums are linear, but JAX before 0.10 only transposes scans that come
+    # out of `jax.jvp`. The unused primal output compiles away.
+    _, d_sums = jax.jvp(
+        lambda values: _box_sums(spec, values, box, weights),
+        (values,),
+        (d_values,),
+    )
+    for name in d_sums:
+      d_sums[name] = d_sums[name] + sum(
           d * s for d, s in zip(d_coordinates, sums['d_' + name])
       )
-
-    d_out = tangent(
-        'raw', values, d_values, box, weights.level, weights.lon, weights.lat
-    )
+    d_out = d_sums['raw']
     if has_lim:
       # Where a bound is active, the result follows the value it is taken from.
       active = below | above
@@ -1236,19 +1259,8 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
       d_out = jnp.concatenate(
           [d_out[..., : spec.limited_start], d_limited], axis=-1
       )
-    tri, d_tri = sums.get('tri'), None
-    if tri is not None:
-      cell = slice(spec.cell_start, spec.cell_start + 2)
-      d_tri = tangent(
-          'tri',
-          values[:, spec.trilinear_start :],
-          d_values[:, spec.trilinear_start :],
-          box._replace(lon=box.lon[cell], lat=box.lat[cell]),
-          weights.level_linear,
-          weights.lon_linear,
-          weights.lat_linear,
-      )
-    primal_out, tangent_out = (out, tri), (d_out, d_tri)
+    primal_out = out, sums.get('tri')
+    tangent_out = d_out, d_sums.get('tri')
     if not axes_are_constant:
       _, from_axes = jax.jvp(
           lambda axes: interpolate(values, coordinates, axes, reference),
@@ -1263,6 +1275,17 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
   function = jax.custom_jvp(interpolate)
   function.defjvp(interpolate_jvp, symbolic_zeros=True)
   return function(values, coordinates, axes, reference)
+
+
+def _flatten_queries(tree, shape: tuple[int, ...]):
+  """Broadcasts the arrays of `tree` to `shape` and flattens them.
+
+  The stencils are computed from flat queries because XLA:GPU otherwise
+  transposes each of their indices and weights. In JAX 0.12 it also transposes
+  everything that a loop over the stencil reads, which makes the interpolation
+  several times slower.
+  """
+  return jax.tree.map(lambda x: jnp.broadcast_to(x, shape).ravel(), tree)
 
 
 def interpolate_3d_gather(
@@ -1362,12 +1385,7 @@ def interpolate_3d_gather(
         horizontal.lat_weights,
         *linear,
     )
-    # With separate query dimensions, XLA:GPU in JAX 0.12 gives the loop over
-    # the stencil the layout of its users and transposes everything it reads,
-    # which makes the interpolation several times slower.
-    return jax.tree.map(
-        lambda x: jnp.broadcast_to(x, lon.shape).ravel(), (box, weights)
-    )
+    return box, weights
 
   extended = extend_with_pole_halo(fields_4d, grid)
   spec = _GatherSpec(
@@ -1381,11 +1399,14 @@ def interpolate_3d_gather(
   if has_lim and limiter_bound_reference is not None:
     reference = jnp.asarray(limiter_bound_reference, dtype=extended.dtype)
     reference = reference - jnp.mean(reference)
+  lat_bounds, sigma_bounds = _flatten_queries(
+      (lat_bounds, sigma_bounds), lon.shape
+  )
   result, tri = _interpolate_box(
       spec,
       stencil,
       jnp.moveaxis(extended, 0, -1).reshape(-1, c_total),
-      (lon, sin_lat, sigma),
+      _flatten_queries((lon, sin_lat, sigma), lon.shape),
       (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds),
       reference,
   )
@@ -1458,6 +1479,13 @@ def interpolate_3d_wind_and_sigma_dot_gather(
         tuple(b[:, jnp.newaxis, jnp.newaxis] for b in bounds)
         for bounds in (centers_bounds, boundaries_bounds)
     )
+  shape = lon.shape
+  lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds = (
+      _flatten_queries(
+          (lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds),
+          shape,
+      )
+  )
   h_stencil = horizontal_stencil(
       grid, lon, sin_lat, 'linear', lat_bounds=lat_bounds
   )
@@ -1514,4 +1542,5 @@ def interpolate_3d_wind_and_sigma_dot_gather(
       sx = sx + sy * lon_w[b]
     acc_w = acc_w + wx * lvl_c_w[a][..., jnp.newaxis]
     acc_sd = acc_sd + sx * lvl_b_w[a]
-  return jnp.moveaxis(acc_w, -1, 0), acc_sd
+  wind = jnp.moveaxis(acc_w.reshape(*shape, -1), -1, 0)
+  return wind, acc_sd.reshape(shape)
