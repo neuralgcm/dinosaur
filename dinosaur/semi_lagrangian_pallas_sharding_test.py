@@ -20,6 +20,7 @@ kernel.
 
 import dataclasses
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -104,7 +105,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
   def test_values_and_gradients(self):
     grid = semi_lagrangian_pallas_test._grid(32, 16)
     expected = _values_and_gradients(grid, 16)
-    for z, x, y in ((1, 1, 2), (2, 1, 1), (1, 2, 1)):
+    for z, x, y in ((1, 1, 2), (1, 1, 4), (2, 1, 1), (1, 2, 1)):
       with self.subTest(f'{z=}, {x=}, {y=}'):
         actual = _values_and_gradients(_sharded(grid, z, x, y), 16)
         # Rounding depends on the CPU: gradients with respect to latitude
@@ -113,6 +114,8 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
   @parameterized.parameters(
       dict(z=2, x=2, y=2, order='cubic', limited=True),
+      # Shards share the polar rows.
+      dict(z=1, x=1, y=4, order='cubic', limited=True),
       # Fewer rows per shard than the halo has.
       dict(z=1, x=1, y=8),
       # Fewer levels per shard than the halo has.
@@ -135,6 +138,17 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       )
 
     self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
+
+  def test_shared_polar_rows(self):
+    grid = _sharded(semi_lagrangian_pallas_test._grid(32, 16), 1, 1, 4)
+    shared = _values_and_gradients(grid, 16)
+    with mock.patch.object(semi_lagrangian_pallas, '_SHARED_POLAR_ROWS', 0):
+      with mock.patch.object(
+          semi_lagrangian_pallas, '_interpolate_sharing_poles'
+      ) as sharing:
+        expected = _values_and_gradients(grid, 16)
+    sharing.assert_not_called()
+    self._assert_close(shared, expected, rtol=5e-5)
 
   @parameterized.parameters(
       dict(z=2, x=2, y=2, levels=1), dict(z=2, x=1, y=4, levels=4)

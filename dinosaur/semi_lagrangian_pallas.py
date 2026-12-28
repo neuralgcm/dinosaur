@@ -148,6 +148,10 @@ _WIDE_COLUMNS = 8
 # fast to small.
 _RING_SHIFTS = (8, 3, 1)
 
+# Number of rows next to each pole that shards along latitude interpolate
+# together. 0 turns this off.
+_SHARED_POLAR_ROWS = 2
+
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Source:
@@ -2476,6 +2480,83 @@ def _slice_with_edges(
   return lax.dynamic_slice_in_dim(x, start + pad, size, axis)
 
 
+def _interpolate_sharing_poles(
+    values: Sequence[jax.Array],
+    queries: Sequence[jax.Array],
+    make_sources,
+    grid: spherical_harmonic.Grid,
+    block: _Block,
+    lat_halo: int,
+    **kwargs,
+) -> list[jax.Array]:
+  """`_interpolate_slabs` for shards that are bands of latitude.
+
+  Windows reach over many longitudes near the poles, so the rows there are slow,
+  and all shards would wait for the first and the last. Hence every shard
+  interpolates some of the points in the rows next to the poles.
+
+  Args:
+    values: per source, the shard's values with `lat_halo` more rows on each
+      side.
+    queries: the shard's `(lon, sin_lat, sigma)`.
+    make_sources: function from `values` to a list of `_Source`.
+    grid: the horizontal grid.
+    block: the rows and levels of the shard.
+    lat_halo: number of rows in a halo.
+    **kwargs: further arguments of `_interpolate_slabs`.
+  """
+  count = _SHARED_POLAR_ROWS
+  shards = grid.spmd_mesh.shape['y']
+  index = lax.axis_index('y')
+  num_levels, num_lons, num_rows = queries[0].shape
+  lon_nodes, sin_lat_nodes = grid.nodal_axes
+  lon_nodes = jnp.asarray(lon_nodes, queries[0].dtype)[:, jnp.newaxis]
+  sin_lat_nodes = jnp.asarray(sin_lat_nodes, queries[1].dtype)
+
+  def interpolate(values, queries, block, mask):
+    """Interpolates where `mask` is True. Results elsewhere are undefined."""
+    lon, sin_lat, sigma = queries
+    # Points that don't move in the horizontal are fast.
+    lon = jnp.where(mask, lon, lon_nodes)
+    sin_lat = jnp.where(mask, sin_lat, sin_lat_nodes[block.rows])
+    return _interpolate_slabs(
+        make_sources(values), grid, lon, sin_lat, sigma, block, **kwargs
+    )
+
+  south = (index == 0, 0, 0)
+  north = (index == shards - 1, num_rows - count, grid.latitude_nodes - count)
+  is_shared = jnp.zeros(num_rows, bool)
+  for is_owner, start, _ in (south, north):
+    is_shared = is_shared.at[start : start + count].set(is_owner)
+  results = interpolate(values, queries, block, ~is_shared)
+
+  # Shards take whole registers: one is as slow as its slowest point.
+  lift = _Lift.create(num_levels, num_lons)
+  register = np.arange(num_levels)[:, np.newaxis] % lift.m * lift.p
+  register = register + np.arange(num_lons) % lift.p
+  is_mine = register[..., np.newaxis] % shards == index
+  for is_owner, start, first_row in (south, north):
+    inputs = (
+        [x[..., start : start + count + 2 * lat_halo] for x in values],
+        [q[..., start : start + count] for q in queries],
+    )
+    inputs = jax.tree.map(lambda x: jnp.where(is_owner, x, 0), inputs)  # pylint: disable=cell-var-from-loop
+    cap = _Block(
+        first_row + np.arange(count, dtype=np.int32),
+        block.levels,
+        row_origin=block.row_origin,
+    )
+    outputs = interpolate(*lax.psum(inputs, 'y'), cap, is_mine)
+    outputs = lax.psum([jnp.where(is_mine, y, 0) for y in outputs], 'y')
+    results = [
+        x.at[..., start : start + count].set(
+            jnp.where(is_owner, y, x[..., start : start + count])
+        )
+        for x, y in zip(results, outputs)
+    ]
+  return results
+
+
 def _interpolate_shard(
     values: Sequence[jax.Array],
     queries: Sequence[jax.Array],
@@ -2557,14 +2638,21 @@ def _interpolate_shard(
   levels = jnp.clip(levels, 0, all_levels - 1).astype(jnp.int32)
   rows = first_row + jnp.arange(num_rows, dtype=jnp.int32)
 
+  block = _Block(rows, levels, row_origin=-lat_halo)
+  kwargs = dict(order=order, lat_shift=lat_shift, level_shift=level_shift)
+  y_shards = mesh.shape['y']
+  if (
+      y_shards > 2  # With two shards, each has a pole.
+      and x_shards == z_shards == 1
+      and level_shift is not None
+      and num_rows >= _SHARED_POLAR_ROWS > 0
+      and num_rows * y_shards == grid.latitude_nodes  # no padding
+  ):
+    return _interpolate_sharing_poles(
+        extended, queries, make_sources, grid, block, lat_halo, **kwargs
+    )
   results = _interpolate_slabs(
-      make_sources(extended),
-      grid,
-      *queries,
-      _Block(rows, levels, row_origin=-lat_halo),
-      order=order,
-      lat_shift=lat_shift,
-      level_shift=level_shift,
+      make_sources(extended), grid, *queries, block, **kwargs
   )
   results = [r[:, level_halo : level_halo + num_levels] for r in results]
   if x_shards > 1:
