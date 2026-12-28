@@ -223,33 +223,6 @@ def is_windowed_3d(
   )
 
 
-def window_clamp_bounds_3d(
-    grid: spherical_harmonic.Grid,
-    lon: jax.Array,
-    sin_lat: jax.Array,
-    sigma: jax.Array,
-    sigma_nodes: Array,
-    order: str,
-    max_lat_shift: int | None,
-    max_vertical_shift: int | None,
-) -> tuple[tuple[Array, Array] | None, tuple[Array, Array] | None]:
-  """Clamp bounds, broadcastable against `lon`, of windowed 3-D queries.
-
-  Returns `(lat_bounds, sigma_bounds)` for grid-aligned queries with both
-  shifts given (`is_windowed_3d`), and `(None, None)` otherwise.
-  """
-  if not is_windowed_3d(lon, grid, max_lat_shift, max_vertical_shift):
-    return None, None
-  lat_bounds = lat_clamp_bounds(grid, max_lat_shift, order, sin_lat.dtype)
-  lo, hi = level_clamp_bounds(
-      sigma_nodes, lon.shape[0], max_vertical_shift, sigma.dtype
-  )
-  return lat_bounds, (
-      lo[:, jnp.newaxis, jnp.newaxis],
-      hi[:, jnp.newaxis, jnp.newaxis],
-  )
-
-
 def target_platform(grid: spherical_harmonic.Grid) -> str:
   """Platform ('cpu', 'gpu' or 'tpu') the interpolation is compiled for.
 
@@ -407,6 +380,38 @@ def extend_with_pole_halo(field: Array, grid: spherical_harmonic.Grid) -> Array:
   return jnp.concatenate([south, phys, north], axis=-1)
 
 
+class SourceBuffer(NamedTuple):
+  """The part of the fields, with halos, that some queries need.
+
+  Attributes:
+    values: [channel, (level,) longitude, latitude] fields, with all longitudes,
+      but maybe only some of the levels and of the latitudes of
+      `extend_with_pole_halo`.
+    row: first latitude of `extend_with_pole_halo` in the buffer, or None if it
+      has all.
+    level: first level in the buffer, or None if it has all.
+  """
+
+  values: jax.Array
+  row: jax.Array | None = None
+  level: jax.Array | None = None
+
+
+def _source_buffer(
+    fields: Array | SourceBuffer, grid: spherical_harmonic.Grid
+) -> SourceBuffer:
+  if isinstance(fields, SourceBuffer):
+    return fields
+  return SourceBuffer(extend_with_pole_halo(fields, grid))
+
+
+def _relative_to(indices, first: jax.Array | None):
+  """Indices into a buffer that starts at index `first`."""
+  if first is None:
+    return indices
+  return tuple(i - first.astype(i.dtype) for i in indices)
+
+
 def _stencil_offsets(order: str) -> np.ndarray:
   """Returns stencil offsets relative to the lower bracketing node."""
   if order == 'linear':
@@ -424,12 +429,9 @@ def _searchsorted_right_minus_one(
   num_nodes = nodes_1d.shape[0]
   if num_nodes <= ONE_HOT_LOOKUP_MAX_NODES and (x.ndim <= 2 or is_tpu):
     return (x[..., jnp.newaxis] >= nodes_1d).sum(axis=-1, dtype=jnp.int32) - 1
-  if is_tpu:
-    index = jnp.searchsorted(nodes_1d, x, side='right', method='scan')
-    return (index - 1).astype(jnp.int32)
-  # Unrolled binary search: the `while` loop of `searchsorted` takes much longer
-  # than the comparisons on GPU. The first index is a scalar, as XLA would spend
-  # seconds on constant folding a lookup of the same node for all queries.
+  # Unrolled binary search, like `searchsorted(..., method='scan_unrolled')`. But
+  # the first index is a scalar here: JAX looks up the same node for all queries,
+  # which XLA spends seconds on constant folding.
   last = jnp.int32(num_nodes - 1)
   index = jnp.int32(0)
   for bit in reversed(range((num_nodes - 1).bit_length())):
@@ -733,30 +735,28 @@ def _interpolate_horizontal_from_flat_index(
 
 
 def interpolate_2d_gather(
-    fields: jax.Array,
+    fields: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
     *,
     order: str,
     limiter: str | None,
-    max_lat_shift: int | None,
+    lat_bounds: tuple[Array, Array] | None = None,
 ) -> jnp.ndarray:
   """Gather-based 2-D interpolation of [C, nx, ny] at shared [*points].
 
-  Grid-aligned queries are clamped to the window of `max_lat_shift` (if not
-  None), exactly as the 'matmul' method clamps them.
+  `lat_bounds` optionally clamps the queries (see `lat_clamp_bounds`).
   """
-  lat_bounds = (
-      lat_clamp_bounds(grid, max_lat_shift, order, sin_lat.dtype)
-      if lon.shape == grid.nodal_shape and max_lat_shift is not None
-      else None
-  )
+  extended, first_row, _ = _source_buffer(fields, grid)
   stencil = _stacked_horizontal_stencil(
       grid, lon, sin_lat, order, lat_bounds=lat_bounds
   )
+  (lat_index,) = _relative_to((stencil.lat_index,), first_row)
+  stencil = dataclasses.replace(
+      stencil, lat_index=lat_index, extended_latitude_size=extended.shape[-1]
+  )
   flat_index = _gather_2d_flat_index(stencil)
-  extended = extend_with_pole_halo(fields, grid)
   platform = target_platform(grid)
   return jax.vmap(
       lambda ext: _interpolate_horizontal_from_flat_index(
@@ -1285,54 +1285,73 @@ def _transpose_sums(spec, num_points, box, weights, sums):
   return lax.scan(add_part, values, (starts, parts))[0]
 
 
-def _box_sums(spec, values, box, weights):
-  """`_direct_sums`, with `_transpose_sums` as its transpose.
+def _linear_call(fun, fun_transpose, x):
+  """`fun(x)` for a linear `fun`, with `fun_transpose` as its transpose.
 
-  JAX has no function that sets the transpose of a linear map `A` and supports
-  `vmap` and higher derivatives, except for solutions of linear equations. The
-  solution of `x = values, y - A(x) = 0` is `y = A(values)`. Both unknowns are
-  in one array, because JAX before 0.12.1 fails if only one of them has a
-  tangent.
+  Like `jax.custom_derivatives.linear_call`, which supports neither `vmap` nor
+  derivatives with respect to other arrays that the functions depend on. Here,
+  both functions can close over such arrays.
+
+  The only transformation of JAX that sets the transpose of a linear map and
+  supports both is `custom_linear_solve`, so this solves the trivial equations
+  `x = b, y - fun(x) = 0`. Both unknowns are in one array, because JAX before
+  0.12.1 fails if only one of them has a tangent.
+
+  Args:
+    fun: linear function of an array.
+    fun_transpose: its transpose.
+    x: the argument, with the dtype of the result.
+
+  Returns:
+    The array `fun(x)`.
   """
-  num_channels, num_queries = spec.num_channels, box.level.size
-  num_sums = 2 * num_channels - spec.trilinear_start
-  values_shape = values.shape
-
-  def direct(x):
-    sums = _direct_sums(spec, x, box, weights)
-    names = ('raw', 'tri')[: len(sums)]
-    return jnp.concatenate([sums[name] for name in names], axis=1)
-
-  def as_dict(y):
-    sums = {'raw': y[:, :num_channels]}
-    if num_sums > num_channels:
-      sums['tri'] = y[:, num_channels:]
-    return sums
+  y_shape = jax.eval_shape(fun, x).shape
 
   def join(x, y):
     return jnp.concatenate([x.ravel(), y.ravel()])
 
   def split(xy):
-    x, y = jnp.split(xy, [math.prod(values_shape)])
-    return x.reshape(values_shape), y.reshape(num_queries, num_sums)
+    return xy[: x.size].reshape(x.shape), xy[x.size :].reshape(y_shape)
 
   def equations(xy):
     x, y = split(xy)
-    return join(x, y - direct(x))
+    return join(x, y - fun(x))
 
-  def solve(_, rhs):
-    x, y = split(rhs)
-    return join(x, y + direct(x))
+  def solve(_, b):
+    x, y = split(b)
+    return join(x, y + fun(x))
 
-  def transpose_solve(_, rhs):
-    x, y = split(rhs)
-    x = x + _transpose_sums(spec, x.shape[0], box, weights, as_dict(y))
-    return join(x, y)
+  def transpose_solve(_, b):
+    x, y = split(b)
+    return join(x + fun_transpose(y), y)
+
+  b = jnp.pad(x.ravel(), (0, math.prod(y_shape)))
+  xy = lax.custom_linear_solve(equations, b, solve, transpose_solve)
+  return split(xy)[1]
+
+
+def _box_sums(spec, values, box, weights):
+  """`_direct_sums`, with `_transpose_sums` as its transpose."""
+  num_channels = spec.num_channels
+
+  def direct(values):
+    sums = _direct_sums(spec, values, box, weights)
+    names = ('raw', 'tri')[: len(sums)]
+    return jnp.concatenate([sums[name] for name in names], axis=1)
+
+  def as_dict(sums):
+    result = {'raw': sums[:, :num_channels]}
+    if sums.shape[1] > num_channels:
+      result['tri'] = sums[:, num_channels:]
+    return result
+
+  def transpose(sums):
+    return _transpose_sums(
+        spec, values.shape[0], box, weights, as_dict(sums)
+    )
 
   values = values.astype(jax.eval_shape(direct, values).dtype)
-  rhs = jnp.pad(values.ravel(), (0, num_queries * num_sums))
-  solution = lax.custom_linear_solve(equations, rhs, solve, transpose_solve)
-  return as_dict(split(solution)[1])
+  return as_dict(_linear_call(direct, transpose, values))
 
 
 def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
@@ -1389,8 +1408,11 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
     axes_are_constant = all(
         map(is_zero, jax.tree_util.tree_leaves(tangents[2], is_leaf=is_zero))
     )
+    zeros = lambda t: (np if t.dtype == jax.dtypes.float0 else jnp).zeros(
+        t.shape, t.dtype
+    )
     d_values, d_coordinates, d_axes, d_reference = tree_map(
-        lambda t: jnp.zeros(t.shape, t.dtype) if is_zero(t) else t, tangents
+        lambda t: zeros(t) if is_zero(t) else t, tangents
     )
     # Each weight depends on one coordinate only.
     (box, weights), (_, d_weights) = jax.jvp(
@@ -1454,7 +1476,7 @@ def _flatten_queries(tree, shape: tuple[int, ...]):
 
 
 def interpolate_3d_gather(
-    fields_4d: jax.Array,
+    fields_4d: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
@@ -1478,7 +1500,8 @@ def interpolate_3d_gather(
   or value tensors, and extracts both quasi-monotone cell bounds and optional
   trilinear values (`trilinear_channel_start`) from the already-gathered
   interior `2x2x2` corners with zero extra gathers. `lat_bounds` and
-  `sigma_bounds` optionally clamp the queries (see `window_clamp_bounds_3d`);
+  `sigma_bounds` optionally clamp the queries (see `lat_clamp_bounds` and
+  `level_clamp_bounds`);
   all outputs then belong to the clamped queries.
 
   Derivatives do not keep the values read: a custom JVP computes the derivatives
@@ -1491,7 +1514,8 @@ def interpolate_3d_gather(
   the trilinear values of the channels from `trilinear_channel_start` on
   (None if `trilinear_channel_start` is None).
   """
-  c_total = fields_4d.shape[0]
+  extended, first_row, first_level = _source_buffer(fields_4d, grid)
+  c_total, num_levels, _, rows = extended.shape
   has_lim = limiter is not None and max(0, limited_channel_start) < c_total
   if has_lim and limiter != 'quasi_monotone':
     raise ValueError(f'unimplemented interpolation {limiter=}')
@@ -1505,7 +1529,7 @@ def interpolate_3d_gather(
 
   def stencil(coordinates, axes):
     lon, sin_lat, sigma = coordinates
-    nodes, lat_bounds, sigma_bounds = axes
+    nodes, lat_bounds, sigma_bounds, first_row, first_level = axes
     horizontal = horizontal_stencil(
         grid,
         lon,
@@ -1523,12 +1547,9 @@ def interpolate_3d_gather(
         sigma_bounds=sigma_bounds,
     )
     box = _Box(
-        level=vertical.indices[0],
-        lon=tuple(
-            i * horizontal.extended_latitude_size
-            for i in horizontal.lon_indices
-        ),
-        lat=horizontal.lat_indices,
+        level=_relative_to(vertical.indices[:1], first_level)[0],
+        lon=tuple(i * rows for i in horizontal.lon_indices),
+        lat=_relative_to(horizontal.lat_indices, first_row),
         bracket_offset=vertical.bracket_offset,
     )
     linear = (None, None, None)
@@ -1552,11 +1573,10 @@ def interpolate_3d_gather(
     )
     return box, weights
 
-  extended = extend_with_pole_halo(fields_4d, grid)
   spec = _GatherSpec(
       num_channels=c_total,
-      stride=extended.shape[-2] * extended.shape[-1],
-      rows=extended.shape[-1],
+      stride=extended.shape[-2] * rows,
+      rows=rows,
       limited_start=max(0, limited_channel_start) if has_lim else c_total,
       trilinear_start=tri_start if has_tri else c_total,
       cell_start=0 if order == 'linear' else 1,
@@ -1565,6 +1585,9 @@ def interpolate_3d_gather(
   if has_lim and limiter_bound_reference is not None:
     reference = jnp.asarray(limiter_bound_reference, dtype=extended.dtype)
     reference = reference - jnp.mean(reference)
+    if first_level is not None:
+      levels = first_level + jnp.arange(num_levels)
+      reference = jnp.take(reference, levels, mode='clip')
   shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
   lat_bounds, sigma_bounds = _flatten_queries((lat_bounds, sigma_bounds), shape)
   result, tri = _interpolate_box(
@@ -1572,7 +1595,8 @@ def interpolate_3d_gather(
       stencil,
       jnp.moveaxis(extended, 0, -1).reshape(-1, c_total),
       _flatten_queries((lon, sin_lat, sigma), shape),
-      (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds),
+      (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds)
+      + (first_row, first_level),
       reference,
   )
   unflatten = lambda x: jnp.moveaxis(x.reshape(*shape, -1), -1, 0)
@@ -1611,8 +1635,8 @@ def wind_sigma_dot_clamp_bounds(
 
 
 def interpolate_3d_wind_and_sigma_dot_gather(
-    wind: jax.Array,
-    sigma_dot: jax.Array,
+    wind: jax.Array | SourceBuffer,
+    sigma_dot: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
@@ -1620,30 +1644,15 @@ def interpolate_3d_wind_and_sigma_dot_gather(
     centers: Array,
     boundaries: Array,
     *,
-    max_lat_shift: int | None,
-    max_vertical_shift: int | None,
+    lat_bounds: tuple[Array, Array] | None = None,
+    centers_bounds: tuple[Array, Array] | None = None,
+    boundaries_bounds: tuple[Array, Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Fused trilinear gather of `wind` and `sigma_dot` sharing one stencil.
 
-  With both shifts given, the queries are clamped to the same windows as in
-  `semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot`.
+  `wind` has shape [C, levels, nx, ny], and `sigma_dot` [1, levels + 1, nx, ny].
+  The bounds optionally clamp the queries (see `wind_sigma_dot_clamp_bounds`).
   """
-  lat_bounds = centers_bounds = boundaries_bounds = None
-  if max_lat_shift is not None and max_vertical_shift is not None:
-    lat_bounds, centers_bounds, boundaries_bounds = wind_sigma_dot_clamp_bounds(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        centers,
-        boundaries,
-        max_lat_shift,
-        max_vertical_shift,
-    )
-    centers_bounds, boundaries_bounds = (
-        tuple(b[:, jnp.newaxis, jnp.newaxis] for b in bounds)
-        for bounds in (centers_bounds, boundaries_bounds)
-    )
   shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
   lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds = (
       _flatten_queries(
@@ -1655,8 +1664,11 @@ def interpolate_3d_wind_and_sigma_dot_gather(
       grid, lon, sin_lat, 'linear', lat_bounds=lat_bounds
   )
   lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
-  lat_idx, lat_w = h_stencil.lat_indices, h_stencil.lat_weights
-  ext_size = h_stencil.extended_latitude_size
+  lat_w = h_stencil.lat_weights
+  wind_ext, first_row, first_center = _source_buffer(wind, grid)
+  sd_ext, _, first_boundary = _source_buffer(sigma_dot, grid)
+  lat_idx = _relative_to(h_stencil.lat_indices, first_row)
+  ext_size = wind_ext.shape[-1]
   is_tpu = targets_tpu(grid)
   lvl_c_idx, lvl_c_w, _, _, _ = vertical_stencil(
       sigma,
@@ -1672,9 +1684,10 @@ def interpolate_3d_wind_and_sigma_dot_gather(
       is_tpu=is_tpu,
       sigma_bounds=boundaries_bounds,
   )
-  wind_ext = extend_with_pole_halo(wind, grid)
-  wind_c = jnp.moveaxis(wind_ext, 0, -1).reshape(-1, wind.shape[0])
-  sd_flat = extend_with_pole_halo(sigma_dot, grid).reshape(-1)
+  lvl_c_idx = _relative_to(lvl_c_idx, first_center)
+  lvl_b_idx = _relative_to(lvl_b_idx, first_boundary)
+  wind_c = jnp.moveaxis(wind_ext, 0, -1).reshape(-1, wind_ext.shape[0])
+  sd_flat = sd_ext.reshape(-1)
   stride_z = grid.longitude_nodes * ext_size
   x_base = [xi * ext_size for xi in lon_idx]
   lat_w_exp = [w[..., jnp.newaxis] for w in lat_w]

@@ -361,7 +361,7 @@ def spatial_mesh(
   return mesh if spherical_harmonic.has_spatial_sharding(mesh) else None
 
 
-def _shard_map(f, mesh: jax.sharding.Mesh, in_specs, out_specs):
+def _shard_map(f, mesh: jax.sharding.Mesh, in_specs, out_specs, **kwargs):
   """`jax.shard_map` of `f`, manual over the spatial axes of `mesh` only.
 
   Any other axis of the mesh (e.g. 'batch') is left to automatic sharding,
@@ -373,6 +373,7 @@ def _shard_map(f, mesh: jax.sharding.Mesh, in_specs, out_specs):
       in_specs=in_specs,
       out_specs=out_specs,
       axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
+      **kwargs,
   )
 
 

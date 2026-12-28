@@ -62,6 +62,7 @@ from typing import Literal, NamedTuple
 
 from dinosaur import coordinate_systems
 from dinosaur import lagrange_interpolation
+from dinosaur import semi_lagrangian_gather
 from dinosaur import semi_lagrangian_matmul
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
@@ -239,11 +240,7 @@ def _resolve_interpolation_method(
   validate_interpolation_method(method)
   if method is not None:
     return method
-  if semi_lagrangian_matmul.spatial_mesh(
-      grid
-  ) is not None or lagrange_interpolation.targets_tpu(grid):
-    return 'matmul'
-  return 'gather'
+  return 'matmul' if lagrange_interpolation.targets_tpu(grid) else 'gather'
 
 
 def _interpolate_2d_multi(
@@ -273,15 +270,15 @@ def _interpolate_2d_multi(
   if fields.ndim == 3:
     # [C, nx, ny] with lon [*points]
     if resolved == 'gather':
-      return lagrange_interpolation.interpolate_2d_gather(
-          fields,
+      return semi_lagrangian_gather.interpolate_2d(
+          fields[:, jnp.newaxis],
           grid,
-          lon,
-          sin_lat,
+          lon[jnp.newaxis],
+          sin_lat[jnp.newaxis],
           order=order,
           limiter=limiter,
           max_lat_shift=max_lat_shift,
-      )
+      )[:, 0]
     if lon.shape == grid.nodal_shape and max_lat_shift is not None:
       return semi_lagrangian_matmul.interpolate_2d_grid(
           fields,
@@ -352,20 +349,15 @@ def _interpolate_2d_multi(
       )
       return jnp.swapaxes(out_by_l, 0, 1)
 
-    return jax.vmap(
-        lambda f_l, lon_l, sl_l: _interpolate_2d_multi(
-            f_l,
-            grid,
-            lon_l,
-            sl_l,
-            order=order,
-            limiter=limiter,
-            method=resolved,
-            max_lat_shift=max_lat_shift,
-        ),
-        in_axes=(1, 0, 0),
-        out_axes=1,
-    )(fields, lon, sin_lat)
+    return semi_lagrangian_gather.interpolate_2d(
+        fields,
+        grid,
+        lon,
+        sin_lat,
+        order=order,
+        limiter=limiter,
+        max_lat_shift=max_lat_shift,
+    )
 
   raise ValueError(f'expected 3-D or 4-D fields; got {fields.shape=}')
 
@@ -387,12 +379,10 @@ class GridInterpolator:
       interpolated values are clipped to the range of the 2✕2 bracketing
       cell corners, which prevents new extrema (and preserves positivity)
       at the cost of formal accuracy at extrema.
-    method: 'gather' (1-D gather + fused contraction, fastest on single GPU),
-      'matmul' (MXU matrix multiplication without unstructured
-      gather/scatter, designed for TPU and SPMD sharding; windowed, see
-      `max_lat_shift`), or None (auto-selects 'matmul' on TPU or when
-      `grid.spmd_mesh` shards a spatial axis, and 'gather' otherwise). Both
-      give the same result to rounding.
+    method: 'gather' (reads the stencil points directly), 'matmul' (MXU matrix
+      multiplication without unstructured gather/scatter, designed for TPU;
+      windowed, see `max_lat_shift`), or None (auto-selects 'matmul' on TPU, and
+      'gather' otherwise). Both give the same result to rounding.
     max_lat_shift: limit, in latitude cells, on the displacement of
       grid-aligned queries (`lon.shape == grid.nodal_shape`, or with a
       leading levels axis), whose point `[..., i, j]` is taken to be the
@@ -549,8 +539,8 @@ def interpolate_3d(
       used to bound `T′ = T − T_ref(σ)` transport in full temperature,
       where a bound on T′ across levels with different `T_ref` would be
       gauge-dependent. Ignored without a limiter.
-    method: 'gather', 'matmul', or None (auto-selected: 'matmul' on TPU or
-      when `grid.spmd_mesh` shards a spatial axis, 'gather' otherwise).
+    method: 'gather', 'matmul', or None (auto-selected: 'matmul' on TPU,
+      'gather' otherwise).
       'gather' reads the stencil points directly. 'matmul' selects them with
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
@@ -626,18 +616,7 @@ def interpolate_3d(
 
   fields_4d = field.reshape((c_total,) + field.shape[-3:])
   if resolved == 'gather':
-    # Windowed queries are clamped exactly as the 'matmul' method clamps them.
-    lat_bounds, sigma_bounds = lagrange_interpolation.window_clamp_bounds_3d(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        order,
-        max_lat_shift,
-        max_vertical_shift,
-    )
-    out_4d, _ = lagrange_interpolation.interpolate_3d_gather(
+    out_4d, _ = semi_lagrangian_gather.interpolate_3d(
         fields_4d,
         grid,
         lon,
@@ -648,8 +627,8 @@ def interpolate_3d(
         limiter=limiter,
         vertical_order=vertical_order,
         limiter_bound_reference=limiter_bound_reference,
-        lat_bounds=lat_bounds,
-        sigma_bounds=sigma_bounds,
+        max_lat_shift=max_lat_shift,
+        max_vertical_shift=max_vertical_shift,
     )
   elif lagrange_interpolation.is_windowed_3d(
       lon, grid, max_lat_shift, max_vertical_shift
@@ -751,25 +730,15 @@ def _interpolate_3d_mixed(
             (c_total - eff_tri, *lon.shape), dtype=fields_4d.dtype
         )
       return out_zero, None
-    lat_bounds, sigma_bounds = lagrange_interpolation.window_clamp_bounds_3d(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        order,
-        max_lat_shift,
-        max_vertical_shift,
-    )
-    return lagrange_interpolation.interpolate_3d_gather(
+    return semi_lagrangian_gather.interpolate_3d(
         fields_4d,
         grid,
         lon,
         sin_lat,
         sigma,
         sigma_nodes,
-        lat_bounds=lat_bounds,
-        sigma_bounds=sigma_bounds,
+        max_lat_shift=max_lat_shift,
+        max_vertical_shift=max_vertical_shift,
         order=order,
         limiter=limiter if eff_lim_start < c_total else None,
         vertical_order=vertical_order,
@@ -1195,7 +1164,7 @@ def departure_points_3d(
         )
       elif use_fused_gather:
         wind_mid, sigma_dot_mid = (
-            lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather(
+            semi_lagrangian_gather.interpolate_3d_wind_and_sigma_dot(
                 wind,
                 sigma_dot_arr,
                 grid,

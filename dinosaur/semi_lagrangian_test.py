@@ -26,6 +26,7 @@ from dinosaur import coordinate_systems
 from dinosaur import lagrange_interpolation
 from dinosaur import primitive_equations
 from dinosaur import semi_lagrangian
+from dinosaur import semi_lagrangian_gather
 from dinosaur import semi_lagrangian_matmul
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
@@ -1649,7 +1650,7 @@ class WindowClampTest(parameterized.TestCase):
         ),
     )
     ref_w, ref_sd = separate('gather')
-    fused_g = lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather(
+    fused_g = semi_lagrangian_gather.interpolate_3d_wind_and_sigma_dot(
         wind, sd, grid, *point, centers, boundaries, **shifts
     )
     fused_m = semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
