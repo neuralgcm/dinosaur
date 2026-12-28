@@ -1795,6 +1795,7 @@ class _Kernel(_Primitive):
       function = jax.vmap(function, tuple(axes))
     return function
 
+  @functools.partial(jax.jit, static_argnums=0)  # Traces equal kernels once.
   def expand(self, *args):
     function = functools.partial(
         _evaluate, self.name, self.layout, self.interpret
