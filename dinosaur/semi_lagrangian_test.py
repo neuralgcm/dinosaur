@@ -1043,20 +1043,40 @@ class MatmulInterpolationTest(parameterized.TestCase):
     v = jnp.zeros((layers,) + grid.nodal_shape, dtype=jnp.float32)
     sigma_dot = jnp.zeros((layers + 1,) + grid.nodal_shape, dtype=jnp.float32)
     tracers = jnp.zeros((10, layers) + grid.nodal_shape, dtype=jnp.float32)
+    # The bounds are for windows of this size. Smaller ones batch more channels.
+    shift = 6
     interp = semi_lagrangian.GridInterpolator(
-        grid, 'cubic', 'quasi_monotone', method='matmul'
+        grid, 'cubic', 'quasi_monotone', method='matmul', max_lat_shift=shift
     )
 
     @jax.jit
     def step_transport(u_in, v_in, sd_in, tr_in):
       dep = semi_lagrangian.departure_points_3d(
-          u_in, v_in, sd_in, coords, dt=600.0, method='matmul'
+          u_in,
+          v_in,
+          sd_in,
+          coords,
+          dt=600.0,
+          method='matmul',
+          max_lat_shift=shift,
+          max_vertical_shift=shift,
       )
       u_out, v_out = semi_lagrangian.transport_wind(
-          u_in, v_in, dep, coords.vertical, interp, vertical_order='cubic'
+          u_in,
+          v_in,
+          dep,
+          coords.vertical,
+          interp,
+          vertical_order='cubic',
+          max_vertical_shift=shift,
       )
       tr_out = semi_lagrangian.transport_scalar(
-          tr_in, dep, coords.vertical, interp, vertical_order='cubic'
+          tr_in,
+          dep,
+          coords.vertical,
+          interp,
+          vertical_order='cubic',
+          max_vertical_shift=shift,
       )
       return u_out, v_out, tr_out
 
