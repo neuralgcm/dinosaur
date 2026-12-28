@@ -1870,7 +1870,9 @@ class _Kernel(_Primitive):
     else:
       cts = [self.bind('interpolate', ct, *args[:2])]
     for n, ct in zip(self.linear, cts, strict=True):
-      jax.tree.map(lambda x, y: x.accum(y), args[n], ct)
+      for x, y in zip(jax.tree.leaves(args[n]), jax.tree.leaves(ct)):
+        if isinstance(x, hijax.GradAccum):  # Others are constants.
+          x.accum(y)
 
   def bind(self, name, *args, batch_axes=None):
     """Applies another function of the same kernel."""
