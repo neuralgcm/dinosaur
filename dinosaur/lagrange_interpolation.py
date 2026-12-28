@@ -1399,18 +1399,17 @@ def interpolate_3d_gather(
   if has_lim and limiter_bound_reference is not None:
     reference = jnp.asarray(limiter_bound_reference, dtype=extended.dtype)
     reference = reference - jnp.mean(reference)
-  lat_bounds, sigma_bounds = _flatten_queries(
-      (lat_bounds, sigma_bounds), lon.shape
-  )
+  shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
+  lat_bounds, sigma_bounds = _flatten_queries((lat_bounds, sigma_bounds), shape)
   result, tri = _interpolate_box(
       spec,
       stencil,
       jnp.moveaxis(extended, 0, -1).reshape(-1, c_total),
-      _flatten_queries((lon, sin_lat, sigma), lon.shape),
+      _flatten_queries((lon, sin_lat, sigma), shape),
       (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds),
       reference,
   )
-  unflatten = lambda x: jnp.moveaxis(x.reshape(*lon.shape, -1), -1, 0)
+  unflatten = lambda x: jnp.moveaxis(x.reshape(*shape, -1), -1, 0)
   result = unflatten(result)
   if not need_tri:
     return result, None
@@ -1479,7 +1478,7 @@ def interpolate_3d_wind_and_sigma_dot_gather(
         tuple(b[:, jnp.newaxis, jnp.newaxis] for b in bounds)
         for bounds in (centers_bounds, boundaries_bounds)
     )
-  shape = lon.shape
+  shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
   lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds = (
       _flatten_queries(
           (lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds),

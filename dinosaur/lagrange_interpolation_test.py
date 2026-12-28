@@ -397,6 +397,33 @@ class GatherDerivativesTest(parameterized.TestCase):
         expected,
     )
 
+  def test_queries_are_broadcast(self):
+    grid = spherical_harmonic.Grid.T21()
+    nodes = np.linspace(0.1, 0.9, 5).astype(np.float32)
+    rng = np.random.default_rng(0)
+    fields = jnp.asarray(rng.normal(size=(2, 5, *grid.nodal_shape)), 'float32')
+    lon, sin_lat = map(jnp.float32, grid.nodal_mesh)
+    sigma = jnp.asarray(nodes[:, np.newaxis, np.newaxis] + 0.01)
+    shape = (5, *grid.nodal_shape)
+
+    def interpolate(*queries):
+      return lagrange_interpolation.interpolate_3d_gather(
+          fields,
+          grid,
+          *queries,
+          nodes,
+          order='cubic',
+          limiter='quasi_monotone',
+          vertical_order='cubic',
+          limiter_bound_reference=None,
+      )[0]
+
+    queries = (lon, sin_lat, sigma)
+    actual = interpolate(*queries)
+    self.assertEqual(actual.shape, (2, *shape))
+    expected = interpolate(*(jnp.broadcast_to(x, shape) for x in queries))
+    np.testing.assert_array_equal(actual, expected)
+
   def test_scan(self):
     loss, args = self._batch_problem((3,))
     gradient = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))
