@@ -29,6 +29,7 @@ from dinosaur import coordinate_systems
 from dinosaur import primitive_equations
 from dinosaur import scales
 from dinosaur import semi_lagrangian
+from dinosaur import semi_lagrangian_limits
 from dinosaur import semi_lagrangian_pallas
 from dinosaur import semi_lagrangian_pallas_test
 from dinosaur import sigma_coordinates
@@ -186,7 +187,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
     vertical = sigma_coordinates.SigmaCoordinates.equidistant(8)
     specs = primitive_equations.PrimitiveEquationsSpecs.from_si()
     limits = [
-        primitive_equations.semi_lagrangian_limits(
+        semi_lagrangian_limits.limits_for_speeds(
             primitive_equations.SemiLagrangianPrimitiveEquations(
                 np.full(8, 288.0),
                 np.zeros(g.modal_shape),

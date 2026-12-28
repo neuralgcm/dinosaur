@@ -24,6 +24,7 @@ from dinosaur import primitive_equations
 from dinosaur import primitive_equations_states
 from dinosaur import scales
 from dinosaur import semi_lagrangian
+from dinosaur import semi_lagrangian_limits
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 from dinosaur import time_integration
@@ -2393,7 +2394,7 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     )
     # 100 m/s for 3 h are 1080 km, and rows are 5.5 degrees or 616 km apart.
     # 4 Pa/s for 3 h are 432 hPa.
-    limits = primitive_equations.semi_lagrangian_limits(equation, dt, **speeds)
+    limits = semi_lagrangian_limits.limits_for_speeds(equation, dt, **speeds)
     self.assertEqual(limits['max_lat_shift'], 2)
     pressure = 1000 * equation._reference_vertical_nodes.centers
     crossed = max(
@@ -2411,7 +2412,7 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
         specs,
     )
     for sign in (1, -1):
-      limits = primitive_equations.semi_lagrangian_limits(
+      limits = semi_lagrangian_limits.limits_for_speeds(
           sigma_equation, sign * dt, **speeds
       )
       # 0.432 in units of layers with a thickness of 0.1, rounded up.
@@ -2423,7 +2424,7 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     ]:
       with self.subTest(kwargs=str(kwargs)):
         with self.assertRaises(ValueError):
-          primitive_equations.semi_lagrangian_limits(equation, dt, **kwargs)
+          semi_lagrangian_limits.limits_for_speeds(equation, dt, **kwargs)
 
   def test_default_limits_are_in_cells(self):
     for num_levels, expected in [(32, 6), (64, 13)]:
@@ -2434,13 +2435,13 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
         equation, _, _, _ = self._hybrid_setup(levels)
         self.assertEqual(equation.max_lat_shift, 2)
         self.assertEqual(
-            primitive_equations._max_vertical_shift(equation), expected
+            primitive_equations.resolve_max_vertical_shift(equation), expected
         )
         changed = dataclasses.replace(
             equation, max_lat_shift=1, max_vertical_shift=None
         )
         self.assertEqual(changed.max_lat_shift, 1)
-        self.assertIsNone(primitive_equations._max_vertical_shift(changed))
+        self.assertIsNone(primitive_equations.resolve_max_vertical_shift(changed))
         # 'auto' follows the levels.
         coarse, _, ref_temps, _ = self._hybrid_setup(
             hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
@@ -2451,8 +2452,8 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
             equation, coords=coarse.coords, reference_temperature=ref_temps
         )
         self.assertEqual(
-            primitive_equations._max_vertical_shift(changed),
-            primitive_equations._max_vertical_shift(coarse),
+            primitive_equations.resolve_max_vertical_shift(changed),
+            primitive_equations.resolve_max_vertical_shift(coarse),
         )
 
   def test_displacements(self):
@@ -2461,7 +2462,7 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     )
     equation, state, _, _ = self._hybrid_setup(levels)
     dt = self._nondim_minutes(equation.physics_specs, 360)
-    limits = primitive_equations.semi_lagrangian_limits(
+    limits = semi_lagrangian_limits.limits_for_speeds(
         equation,
         dt,
         max_meridional_wind=100 * s_units.m / s_units.s,
@@ -2475,10 +2476,10 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
         with mock.patch.object(
             type(equation), 'nodal_velocities', return_value=flow
         ):
-          result = primitive_equations.semi_lagrangian_displacements(
+          result = semi_lagrangian_limits.displacements(
               limited, state, dt
           )
-          unlimited = primitive_equations.semi_lagrangian_displacements(
+          unlimited = semi_lagrangian_limits.displacements(
               dataclasses.replace(
                   equation, max_lat_shift=None, max_vertical_shift=None
               ),

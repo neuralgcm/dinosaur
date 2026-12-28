@@ -20,7 +20,6 @@ compile for every distinct kernel, some cases only run on TPU.
 
 import functools
 from unittest import mock
-import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -113,9 +112,6 @@ def set_up_kernel(test):
   )
   # Other test modules enable float64 for the whole process when imported.
   test.enter_context(jax.enable_x64(False))
-  # Falling back to 'matmul' is an error, unless a test expects the warning.
-  test.enter_context(warnings.catch_warnings())
-  warnings.filterwarnings('error', "method='matmul' is used")
 
 
 class SemiLagrangianPallasTest(parameterized.TestCase):
@@ -597,7 +593,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       ('small_grid', 16, 8, 7, 2, 'grid is too small'),
       ('tall_window', 32, 60, 14, 30, 'scratch memory'),
   )
-  def test_unsupported_inputs_fall_back(
+  def test_unsupported_inputs(
       self, num_lat, levels, lat_shift, level_shift, message
   ):
     grid = _grid(2 * num_lat, num_lat)
@@ -612,14 +608,26 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         max_vertical_shift=level_shift,
     )
     with mock.patch.object(semi_lagrangian_pallas, '_SCRATCH_BYTES', 2**24):
-      with self.assertWarnsRegex(UserWarning, message):
-        actual = interpolate(method='pallas')
-    np.testing.assert_array_equal(actual, interpolate(method='matmul'))
+      with self.assertRaisesRegex(ValueError, message):
+        interpolate(method='pallas')
+
+  def test_needs_limits(self):
+    grid = _grid(32, 16)
+    fields, queries, nodes = _setup(grid, 8, 1)
+    with self.assertRaisesRegex(ValueError, 'needs limits'):
+      semi_lagrangian.interpolate_3d(
+          fields, grid, *queries, nodes, method='pallas', max_lat_shift=None
+      )
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, method='pallas', max_lat_shift=None
+    )
+    with self.assertRaisesRegex(ValueError, 'needs limits'):
+      interpolator(fields[0], *queries[:2])
 
 
-class FallbackTest(absltest.TestCase):
+class SelectionTest(absltest.TestCase):
 
-  def test_other_platforms_fall_back(self):
+  def test_other_platforms(self):
     if jax.default_backend() == 'tpu':
       self.skipTest('needs another platform')
     grid = _grid(32, 16)
@@ -627,11 +635,55 @@ class FallbackTest(absltest.TestCase):
     interpolate = functools.partial(
         semi_lagrangian.interpolate_3d, fields, grid, *queries, nodes
     )
-    jax.clear_caches()  # Of calls that ran the interpreter.
-    with self.assertWarnsRegex(UserWarning, 'not a TPU'):
-      actual = interpolate(method='pallas')
-    jax.clear_caches()
-    np.testing.assert_array_equal(actual, interpolate(method='matmul'))
+    with self.assertRaisesRegex(ValueError, 'not a TPU'):
+      interpolate(method='pallas')
+    np.testing.assert_array_equal(interpolate(), interpolate(method='gather'))
+
+  def test_default_on_tpu(self):
+    grid = _grid(32, 16)
+    fields, queries, nodes = _setup(grid, 8, 3)
+    wind, sigma_dot = fields, jnp.concatenate([fields[0], fields[0, :1]])
+    boundaries = _nodes(8)[1]
+    limits = dict(max_lat_shift=1, max_vertical_shift=1)
+    interpolator = functools.partial(
+        semi_lagrangian.GridInterpolator, grid, max_lat_shift=1
+    )
+    functions = {
+        'interpolate_3d_grid': lambda method: semi_lagrangian.interpolate_3d(
+            fields, grid, *queries, nodes, method=method, **limits
+        ),
+        'interpolate_2d_grid_levels': lambda method: interpolator(
+            method=method
+        )(fields[0], *queries[:2]),
+        'interpolate_3d_wind_and_sigma_dot': lambda method: (
+            semi_lagrangian._interpolate_3d_wind_and_sigma_dot(
+                wind,
+                sigma_dot,
+                grid,
+                *queries,
+                nodes,
+                boundaries,
+                method=method,
+                **limits,
+            )
+        ),
+    }
+    with mock.patch.object(
+        lagrange_interpolation, 'targets_tpu', return_value=True
+    ):
+      for name, function in functions.items():
+        with self.subTest(name):
+          expected = function('matmul')
+          with mock.patch.object(semi_lagrangian_pallas, name) as kernel:
+            kernel.side_effect = semi_lagrangian_pallas.UnsupportedError
+            jax.tree.map(
+                np.testing.assert_array_equal, function(None), expected
+            )
+            with self.assertRaises(ValueError):
+              function('pallas')
+            self.assertEqual(kernel.call_count, 2)
+            function('matmul')
+            self.assertEqual(kernel.call_count, 2)
 
 
 if __name__ == '__main__':

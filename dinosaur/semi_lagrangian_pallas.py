@@ -57,7 +57,9 @@ with derivatives of the weights. The rest (halos, clamping) is differentiated by
 JAX. The vertical nodes and the bound reference of the limiter are taken as
 constant.
 
-Batching. `jax.vmap` adds an axis to the grid of kernel calls.
+Batching. `jax.vmap` adds an axis to the grid of kernel calls, as if every batch
+element had its own departure points. Stack fields that share them as channels
+instead, so that they share the stencils.
 
 Two-dimensional interpolation. Fields of a single level use the same kernel,
 with bands of latitudes in place of levels (`_interpolate_bands`), so that they
@@ -65,7 +67,9 @@ fill the sublanes too. Several levels are a batch.
 
 Scratch memory. The kernel is planned from an estimate of the memory it needs.
 Channels that don't fit are interpolated in turn, and so are slabs of levels of
-deep grids. If a single channel of a thin slab doesn't fit, 'matmul' is used.
+deep grids. If a single channel of a thin slab doesn't fit, the kernel raises an
+error. Batches don't change the plan, since calls run in turn and reuse the
+memory.
 """
 
 from __future__ import annotations
@@ -75,7 +79,6 @@ import dataclasses
 import functools
 import math
 from typing import Literal, NamedTuple
-import warnings
 
 from dinosaur import lagrange_interpolation
 from dinosaur import semi_lagrangian_matmul
@@ -101,7 +104,7 @@ _SUBLANES = 8
 _REGISTER = (_SUBLANES, _LANES)
 
 # Whether to run the kernel in the Pallas interpreter on other platforms than
-# TPU, instead of falling back to 'matmul'. This is very slow: for tests only.
+# TPU, instead of raising an error. This is very slow: for tests only.
 _INTERPRET = False
 
 # On-chip memory (VMEM) of one kernel call, as a part of what a core of the TPU
@@ -2785,15 +2788,19 @@ def _interpolate(
   )([s.values for s in sources], queries, constants)
 
 
-def _is_supported(
+class UnsupportedError(ValueError):
+  """The kernel doesn't support the inputs."""
+
+
+def _check_supported(
     sources: Sequence[_Source],
     grid: spherical_harmonic.Grid,
     queries: Sequence[jax.Array],
     order: str,
     max_lat_shift: int,
     max_vertical_shift: int | None,
-) -> bool:
-  """Whether the kernel applies. If not, warns that 'matmul' is used."""
+) -> None:
+  """Raises `UnsupportedError` if the kernel doesn't apply."""
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
   lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
@@ -2829,7 +2836,12 @@ def _is_supported(
   elif any(x.dtype != jnp.float32 for x in arrays):
     reason = 'not all inputs are float32'
   elif grid.nodal_padding != (0, 0):
-    reason = 'the nodal grid is padded'
+    reason = (
+        'the nodal grid is padded: use a number of latitudes that is divisible '
+        'among shards and nodal_shape_multiple=1'
+    )
+  elif vertical and any(s.values.shape[1] % z_shards for s in sources):
+    reason = 'the levels of the fields are not divisible among shards'
   elif (vertical and num_levels < _SUBLANES) or num_levels % z_shards:
     reason = f'{num_levels} levels are too few, or not divisible among shards'
   elif grid.longitude_nodes < 32 or grid.latitude_nodes < max(
@@ -2844,9 +2856,8 @@ def _is_supported(
   elif not fits():
     reason = 'the windows are too large for the scratch memory of a TPU'
   else:
-    return True
-  warnings.warn(f"method='matmul' is used instead of 'pallas' since {reason}.")
-  return False
+    return
+  raise UnsupportedError(f"method='pallas' is not supported: {reason}")
 
 
 def interpolate_3d_grid(
@@ -2868,33 +2879,14 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Falls back to that function, with a warning, on platforms other than TPU, on a
-  grid with nodal padding, for dtypes other than float32, for fewer than 8
-  levels and for windows that are too large for the grid or the kernel's scratch
-  memory.
+  Raises `UnsupportedError` on platforms other than TPU, on a grid with nodal
+  padding, for dtypes other than float32, for fewer than 8 levels and for windows
+  that are too large for the grid or the kernel's scratch memory.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
   if limited_start >= num_channels:
     limiter_bound_reference = None
-
-  def matmul(fields, lon, sin_lat, sigma, nodes, reference):
-    return semi_lagrangian_matmul.interpolate_3d_grid(
-        fields,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        nodes,
-        order=order,
-        limiter=limiter,
-        vertical_order=vertical_order,
-        limiter_bound_reference=reference,
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-        limited_channel_start=limited_channel_start,
-        trilinear_channel_start=trilinear_channel_start,
-    )
 
   nodes = jnp.asarray(sigma_nodes, jnp.float32)
   reference = limiter_bound_reference
@@ -2904,10 +2896,11 @@ def interpolate_3d_grid(
   source = _Source(fields_4d, nodes, vertical_order, limited_start, reference)
   queries = (lon, sin_lat, sigma)
   shifts = (max_lat_shift, max_vertical_shift)
-  if lon.shape[0] != fields_4d.shape[1] or not _is_supported(
-      [source], grid, queries, order, *shifts
-  ):
-    return matmul(fields_4d, *queries, sigma_nodes, limiter_bound_reference)
+  if lon.shape[0] != fields_4d.shape[1]:
+    raise UnsupportedError(
+        "method='pallas' needs queries at every level of the fields"
+    )
+  _check_supported([source], grid, queries, order, *shifts)
 
   (values,) = _interpolate([source], grid, *queries, order, *shifts)
   if trilinear_channel_start is None:
@@ -2938,25 +2931,16 @@ def interpolate_2d_grid_levels(
 ) -> jax.Array:
   """As the function of this name in `semi_lagrangian_matmul`.
 
-  Falls back to it like `interpolate_3d_grid`, except that any number of levels
-  is supported.
+  Raises `UnsupportedError` like `interpolate_3d_grid`, except that any number of
+  levels is supported.
   """
   num_channels = fields.shape[0]
   limited_start = num_channels if limiter is None else 0
   # There is no vertical interpolation and so no vertical nodes.
   source = _Source(fields, jnp.zeros(1, jnp.float32), 'none', limited_start)
-  if not _is_supported(
+  _check_supported(
       [source], grid, (lon, sin_lat), order, max_lat_shift, None
-  ):
-    return semi_lagrangian_matmul.interpolate_2d_grid_levels(
-        fields,
-        grid,
-        lon,
-        sin_lat,
-        order=order,
-        limiter=limiter,
-        max_lat_shift=max_lat_shift,
-    )
+  )
   sigma = jnp.zeros_like(lon)
   (values,) = _interpolate(
       [source], grid, lon, sin_lat, sigma, order, max_lat_shift, None
@@ -2978,29 +2962,13 @@ def interpolate_3d_wind_and_sigma_dot(
     max_vertical_shift: int,
 ) -> tuple[jax.Array, jax.Array]:
   """As the function of this name in `semi_lagrangian_matmul`."""
-
-  def matmul(wind, sigma_dot, lon, sin_lat, sigma, centers, boundaries):
-    return semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
-        wind,
-        sigma_dot,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        centers,
-        boundaries,
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-    )
-
   sources = [
       _Source(x, jnp.asarray(nodes, jnp.float32), 'linear', x.shape[0])
       for x, nodes in ((wind, centers), (sigma_dot[jnp.newaxis], boundaries))
   ]
   queries = (lon, sin_lat, sigma)
   shifts = (max_lat_shift, max_vertical_shift)
-  if not _is_supported(sources, grid, queries, 'linear', *shifts):
-    return matmul(wind, sigma_dot, *queries, centers, boundaries)
+  _check_supported(sources, grid, queries, 'linear', *shifts)
   wind_out, sigma_dot_out = _interpolate(
       sources, grid, *queries, 'linear', *shifts
   )

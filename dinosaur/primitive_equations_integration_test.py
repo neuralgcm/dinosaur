@@ -767,8 +767,8 @@ class IntegrationTest(absltest.TestCase):
       )
       self.assertIsNone(semi_lagrangian_matmul.spatial_mesh(batch_grid))
       self.assertEqual(
-          semi_lagrangian._resolve_interpolation_method(None, batch_grid),
-          semi_lagrangian._resolve_interpolation_method(None, grid),
+          semi_lagrangian._methods_to_try(None, batch_grid),
+          semi_lagrangian._methods_to_try(None, grid),
       )
       actual = semi_lagrangian.interpolate_3d(
           fields, batch_grid, lon, sin_lat, sigma, centers, **kw
@@ -781,8 +781,8 @@ class IntegrationTest(absltest.TestCase):
       )
       self.assertIsNotNone(semi_lagrangian_matmul.spatial_mesh(mixed_grid))
       self.assertEqual(
-          semi_lagrangian._resolve_interpolation_method(None, mixed_grid),
-          'matmul',
+          semi_lagrangian._methods_to_try(None, mixed_grid),
+          ('matmul',),
       )
       # The shard_map is manual over 'x' and 'y' only: the batch axis of the
       # mesh stays under automatic sharding.
