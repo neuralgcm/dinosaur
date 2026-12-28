@@ -923,6 +923,21 @@ class ExplicitTermsSplitTest(parameterized.TestCase):
         )
 
 
+def assert_log_surface_pressure_transport_ignores_mean(equation, state, dt):
+  """Checks that the mean of `ln pₛ` adds no rounding error to transport."""
+  departure = equation.departure_points(equation.nodal_velocities(state), dt)
+  log_sp = jnp.asarray(state.log_surface_pressure)
+  zero_mean = state.replace(log_surface_pressure=log_sp.at[..., 0, 0].set(0))
+  actual = equation.semi_lagrangian_transport(state, departure)
+  expected = equation.semi_lagrangian_transport(zero_mean, departure)
+  np.testing.assert_allclose(
+      actual.log_surface_pressure,
+      expected.log_surface_pressure.at[..., 0, 0].add(log_sp[..., 0, 0]),
+      rtol=1e-6,
+      atol=1e-7,
+  )
+
+
 class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
   """Tests for the semi-Lagrangian primitive equations (dry, sigma)."""
 
@@ -1001,6 +1016,35 @@ class SemiLagrangianPrimitiveEquationsTest(parameterized.TestCase):
     )
     max_divergence = np.abs(grid.to_nodal(final.divergence)).max()
     self.assertLess(float(max_divergence), 2e-2)
+
+  def test_log_surface_pressure_transport_ignores_mean(self):
+    equation, _, state = self._setup(
+        spherical_harmonic.Grid.T21(), perturbation=True
+    )
+    dt = self._nondim_minutes(equation.physics_specs, 30)
+    assert_log_surface_pressure_transport_ignores_mean(equation, state, dt)
+
+  def test_transport_does_not_accumulate_transform_errors(self):
+    """Errors of `to_modal` only affect the changes, not the whole state."""
+    equation, _, state = self._setup(
+        spherical_harmonic.Grid.T21(), perturbation=True
+    )
+    state.tracers = {'q': state.temperature_variation.at[..., 0, 0].add(1.0)}
+    state = equation.coords.horizontal.clip_wavenumbers(state)
+    at_rest = jax.tree_util.tree_map(
+        jnp.zeros_like, equation.nodal_velocities(state)
+    )
+    departure = equation.departure_points(at_rest, 1.0)
+    to_modal = spherical_harmonic.Grid.to_modal
+    with mock.patch.object(
+        spherical_harmonic.Grid,
+        'to_modal',
+        lambda grid, x: jax.tree_util.tree_map(
+            lambda y: 1.1 * y, to_modal(grid, x)
+        ),
+    ):
+      actual = equation.semi_lagrangian_transport(state, departure)
+    assert_states_close(state, actual, rtol=0, atol=3e-4)
 
   def test_baroclinic_wave_consistency_with_eulerian(self):
     """SL at dt=30min tracks the Eulerian core at dt=10min."""
@@ -2102,6 +2146,14 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
     nonadvective = eulerian.explicit_nonadvective_terms(state)
     reconstructed = jax.tree.map(lambda x, y: x + y, advective, nonadvective)
     assert_states_close(full, reconstructed, rtol=1e-4, atol=1e-6)
+
+  def test_log_surface_pressure_transport_ignores_mean(self):
+    hybrid_levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
+        8, sigma_exponent=1.5, stretch_exponent=0.5
+    )
+    equation, state, _, _ = self._hybrid_setup(hybrid_levels)
+    dt = self._nondim_minutes(equation.physics_specs, 30)
+    assert_log_surface_pressure_transport_ignores_mean(equation, state, dt)
 
   def test_moist_reduces_to_dry_on_hybrid_levels(self):
     """With q = 0, the moist hybrid SL class matches the dry one."""

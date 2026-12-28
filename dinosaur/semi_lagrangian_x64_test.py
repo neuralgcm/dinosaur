@@ -612,6 +612,28 @@ class _StateDependentForcingRingODE(_RingAdvectionODE):
     return jnp.cos(self.theta) * (1 + self.coupling * jnp.mean(state))
 
 
+class _StiffRingODE(_RingAdvectionODE):
+  """Ring advection past a stationary forcing balanced by a fast relaxation.
+
+  DX/Dt = γ·(cos(θ) − X), with a fraction `residual` of the relaxation left to
+  the non-advective terms: like the pressure gradient force over mountains,
+  whose implicit part uses a reference temperature.
+  """
+
+  def __init__(self, num_points, omega, gamma, residual):
+    super().__init__(num_points, omega, gamma)
+    self.residual = residual
+
+  def nonadvective_terms(self, state):
+    return self.gamma * (jnp.cos(self.theta) - self.residual * state)
+
+  def implicit_terms(self, state):
+    return -(1 - self.residual) * self.gamma * state
+
+  def implicit_inverse(self, state, step_size):
+    return state / (1 + step_size * (1 - self.residual) * self.gamma)
+
+
 class SemiLagrangianSteppersTest(parameterized.TestCase):
 
   def test_reduces_to_crank_nicolson_rk2_for_zero_velocities(self):
@@ -683,6 +705,20 @@ class SemiLagrangianSteppersTest(parameterized.TestCase):
     for order in orders:
       self.assertGreater(order, 1.7)
       self.assertLess(order, 2.4)
+
+  def test_accurate_for_stationary_stiff_forcing(self):
+    """The predictor averages the forcing over the ends of the trajectory."""
+    omega, gamma = 1.0, 20.0
+    equation = _StiffRingODE(64, omega, gamma, residual=0.3)
+    dt = 0.2  # Several relaxation times.
+    step = jax.jit(
+        time_integration.semi_lagrangian_crank_nicolson_rk2(equation, dt)
+    )
+    state = time_integration.repeated(step, 200)(jnp.zeros(64))
+    exact = np.real(np.exp(1j * equation.theta) / (1 + 1j * omega / gamma))
+    # The error is 0.02 if the predictor takes the forcing from the departure
+    # points only.
+    np.testing.assert_allclose(state, exact, atol=1e-3)
 
   def test_settls_second_order_convergence(self):
     """SETTLS with the RK2 bootstrap converges at second order."""

@@ -2305,7 +2305,7 @@ def _transport_log_surface_pressure(
     log_surface_pressure: Array,
     departure: PrimitiveDeparturePoints,
 ) -> Array:
-  """Transports modal `ln pₛ` along the 2-D trajectories; returns it nodal."""
+  """Returns the nodal change of modal `ln pₛ` along the 2-D trajectories."""
   grid = equation.coords.horizontal
   interpolator = semi_lagrangian.GridInterpolator(
       grid,
@@ -2317,8 +2317,8 @@ def _transport_log_surface_pressure(
   log_sp_nodal = grid.to_nodal(log_surface_pressure)
   if equation.terrain_smoothed_log_sp:
     # interpolate the smoothed variable ψ = ln pₛ + C: the terrain-locked
-    # parts cancel before interpolation; C is static, so it is removed
-    # exactly at the arrival nodes (its advection is in the forcing).
+    # parts cancel before interpolation; C is static, so it cancels in the
+    # change at the arrival nodes (its advection is in the forcing).
     correction = _nodal_terrain_correction(equation)
     log_sp_nodal = log_sp_nodal + correction
   transported = semi_lagrangian.transport_scalar_2d(
@@ -2326,9 +2326,7 @@ def _transport_log_surface_pressure(
       departure.horizontal,
       interpolator,
   )
-  if equation.terrain_smoothed_log_sp:
-    transported = transported - correction
-  return transported
+  return transported - log_sp_nodal
 
 
 def _reassemble_modal_state(
@@ -2339,20 +2337,18 @@ def _reassemble_modal_state(
     log_surface_pressure: Array,
     modal_tracers_nodal: Sequence[Array],
     modal_names: Sequence[str],
-    sim_time: Any,
 ) -> State:
-  """Maps transported nodal fields back to a modal `State`.
+  """Maps nodal changes of fields by transport to a modal `State`.
 
   Args:
     grid: horizontal grid.
-    u: transported nodal zonal wind.
-    v: transported nodal meridional wind.
-    temperature_variation: transported nodal temperature variation.
-    log_surface_pressure: transported nodal `ln pₛ`.
-    modal_tracers_nodal: transported nodal values of the tracers carried
+    u: change of the nodal zonal wind.
+    v: change of the nodal meridional wind.
+    temperature_variation: change of the nodal temperature variation.
+    log_surface_pressure: change of nodal `ln pₛ`.
+    modal_tracers_nodal: changes of the nodal values of the tracers carried
       modally, in the order of `modal_names`.
     modal_names: names of the modally carried tracers.
-    sim_time: simulation time, passed through.
 
   Returns:
     A modal `State` holding only the modally carried tracers, with
@@ -2370,7 +2366,6 @@ def _reassemble_modal_state(
           name: grid.to_modal(value)
           for name, value in zip(modal_names, modal_tracers_nodal)
       },
-      sim_time=sim_time,
   )
   return grid.clip_wavenumbers(transported)
 
@@ -2413,6 +2408,9 @@ def _transport_state(
       *(grid.to_nodal(state.tracers[k]) for k in modal_names),
       *(jnp.asarray(state.tracers[k]) for k in nodal_names),
   ]
+  temperature_variation = grid.to_nodal(state.temperature_variation)
+  num_modal = len(modal_names)
+  before = (u, v, temperature_variation, tuple(tracers[:num_modal]))
   u, v, temperature_variation, tracers, low_order = (
       _transport_winds_temperature_and_tracers(
           equation,
@@ -2420,26 +2418,40 @@ def _transport_state(
           vertical_nodes,
           u,
           v,
-          grid.to_nodal(state.temperature_variation),
+          temperature_variation,
           tracers,
           num_low_order=len(nodal_names) if with_low_order_tracers else 0,
       )
   )
-  log_surface_pressure = _transport_log_surface_pressure(
-      equation, state.log_surface_pressure, departure
+  # Hold out the large mean of `ln pₛ` to avoid float32 rounding errors.
+  log_sp = jnp.asarray(state.log_surface_pressure)
+  log_sp_anomaly = log_sp.at[..., 0, 0].set(0)
+  log_sp_change = _transport_log_surface_pressure(
+      equation, log_sp_anomaly, departure
   )
 
-  num_modal = len(modal_names)
-  transported = _reassemble_modal_state(
+  # Only transform the changes. The errors of transforming whole fields would
+  # add up over many steps, most of all with `tensorfloat32` precision.
+  after = (u, v, temperature_variation, tuple(tracers[:num_modal]))
+  u, v, temperature_variation, modal_tracers = jax.tree_util.tree_map(
+      jnp.subtract, after, before
+  )
+  changes = _reassemble_modal_state(
       grid,
       u,
       v,
       temperature_variation,
-      log_surface_pressure,
-      tuple(tracers[i] for i in range(num_modal)),
+      log_sp_change,
+      modal_tracers,
       modal_names,
-      state.sim_time,
   )
+  modal_state = state.replace(
+      tracers={name: state.tracers[name] for name in modal_names},
+      sim_time=None,
+  )
+  transported = jax.tree_util.tree_map(
+      jnp.add, grid.clip_wavenumbers(modal_state), changes
+  ).replace(sim_time=state.sim_time)
   nodal_tracers = {
       name: tracers[num_modal + i] for i, name in enumerate(nodal_names)
   }
@@ -2449,7 +2461,7 @@ def _transport_state(
       if with_low_order_tracers
   }
   result = transported.replace(
-      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers}
+      tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers},
   )
   return result, low_order_tracers
 
