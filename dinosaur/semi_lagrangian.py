@@ -648,9 +648,8 @@ def interpolate_3d(
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
       'pallas' is a faster TPU kernel for grid-aligned float32 queries with
-      both windows, at least 8 levels and no nodal padding. If chosen
-      explicitly, it raises an error for other inputs. All methods evaluate the
-      same (clamped) queries and agree to rounding.
+      both windows. If chosen explicitly, it raises an error for other inputs. All methods evaluate the same (clamped) queries
+      and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -1006,27 +1005,23 @@ def _interpolate_3d_wind_and_sigma_dot(
   limits = dict(
       max_lat_shift=max_lat_shift, max_vertical_shift=max_vertical_shift
   )
-  # One pass for both, which finds the horizontal stencils only once.
-  if methods[0] == 'gather':
-    fused = lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather
-  else:
-    fused = functools.partial(
-        _call_windowed, methods, 'interpolate_3d_wind_and_sigma_dot'
-    )
-  can_fuse = (
+  args = (wind, sigma_dot, grid, *points, centers, boundaries)
+  # One pass for both, if possible, finds the horizontal stencils only once.
+  if (
       wind.shape[1:] == lon.shape == (len(centers),) + grid.nodal_shape
       and sigma_dot.shape == (len(boundaries),) + grid.nodal_shape
       and min(len(centers), len(boundaries)) >= 2
-      and (
-          methods[0] == 'gather'
-          or (
-              None not in limits.values()
-              and semi_lagrangian_matmul.mesh_z_shards(grid.spmd_mesh) == 1
-          )
-      )
-  )
-  if can_fuse:
-    return fused(wind, sigma_dot, grid, *points, centers, boundaries, **limits)
+  ):
+    name = 'interpolate_3d_wind_and_sigma_dot'
+    if methods[0] == 'gather':
+      return getattr(lagrange_interpolation, f'{name}_gather')(*args, **limits)
+    if None not in limits.values():
+      if semi_lagrangian_matmul.mesh_z_shards(grid.spmd_mesh) == 1:
+        return _call_windowed(methods, name, *args, **limits)
+      # 'matmul' can't do this if the levels are sharded.
+      result = _call_pallas(methods, name, *args, **limits)
+      if result is not None:
+        return result
   interpolate = functools.partial(
       interpolate_3d, order='linear', method=method, **limits
   )

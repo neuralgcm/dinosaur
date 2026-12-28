@@ -2280,6 +2280,15 @@ def _interpolate_slabs(
     )
     inputs = (source.values, lon, sin_lat)
     return [jax.vmap(function, in_axes=(1, 0, 0), out_axes=1)(*inputs)]
+  queried_levels = lon.shape[0]
+  if queried_levels < _SUBLANES:
+    # Repeats the last level. No query needs the additional source levels.
+    pad = functools.partial(_pad_edge, count=_SUBLANES - queried_levels)
+    sources = [
+        dataclasses.replace(s, values=pad(s.values, 1)) for s in sources
+    ]
+    lon, sin_lat, sigma = (pad(x, 0) for x in (lon, sin_lat, sigma))
+    block = dataclasses.replace(block, levels=pad(block.levels, 0))
   num_levels = lon.shape[0]
   slabs = _slabs(sources, num_levels, grid, order, lat_shift, level_shift)
   results = []
@@ -2301,7 +2310,9 @@ def _interpolate_slabs(
         level_shift=level_shift,
     )
     results.append([x[:, start - first : stop - first] for x in values])
-  return [jnp.concatenate(x, axis=1) for x in zip(*results)]
+  return [
+      jnp.concatenate(x, axis=1)[:, :queried_levels] for x in zip(*results)
+  ]
 
 
 def _kernel_queries(
@@ -2508,6 +2519,17 @@ def _interpolate_bands(
   return result[:num_rows].T
 
 
+def _physical_nodes(grid: spherical_harmonic.Grid) -> list[np.ndarray]:
+  """Longitudes and sines of the latitudes without padding."""
+  sizes = (grid.longitude_nodes, grid.latitude_nodes)
+  return [np.asarray(x)[:n] for x, n in zip(grid.nodal_axes, sizes)]
+
+
+def _pad_nodes(x: jax.Array, lon: int, lat: int) -> jax.Array:
+  """Adds zeros after the last longitudes and latitudes."""
+  return jnp.pad(x, [(0, 0)] * (x.ndim - 2) + [(0, lon), (0, lat)])
+
+
 def _slice_with_edges(
     x: jax.Array, axis: int, start: Array, size: int, pad: int
 ) -> jax.Array:
@@ -2516,6 +2538,46 @@ def _slice_with_edges(
   width[axis] = (pad, pad)
   x = jnp.pad(x, width, mode='edge')
   return lax.dynamic_slice_in_dim(x, start + pad, size, axis)
+
+
+def _add_level_halo(
+    x: jax.Array, halo: int, num_levels: int, z_shards: int
+) -> jax.Array:
+  """Adds `halo` levels of other shards on both sides of a shard's levels.
+
+  Beyond the first and last level, the halo has arbitrary finite values.
+
+  Args:
+    x: [channel, level, longitude, latitude] with the `num_levels` levels of the
+      shard. If there is one more level, it is the last one of the whole field,
+      which has one more level than the shards together.
+    halo: number of levels.
+    num_levels: see above.
+    z_shards: number of shards.
+
+  Returns:
+    `num_levels + 2 * halo` levels, and one more if `x` has one more.
+  """
+  own, last = x[:, :num_levels], x[:, num_levels:]
+  extra = last.shape[1]
+  index = lax.axis_index('z')
+  if num_levels < halo + extra:
+    levels = lax.all_gather(own, 'z', axis=1, tiled=True)
+    return _slice_with_edges(
+        jnp.concatenate([levels, last], axis=1),
+        1,
+        index * num_levels - halo,
+        num_levels + 2 * halo + extra,
+        halo,
+    )
+  shards = np.arange(z_shards)
+  up = list(zip(shards, np.roll(shards, -1)))
+  below = lax.ppermute(own[:, num_levels - halo :], 'z', up)
+  above = lax.ppermute(own[:, : halo + extra], 'z', [(b, a) for a, b in up])
+  if extra:
+    first = jnp.where(index == z_shards - 1, last, above[:, :1])
+    above = above.at[:, :1].set(first)
+  return jnp.concatenate([below, own, above], axis=1)
 
 
 def _interpolate_sharing_poles(
@@ -2608,7 +2670,8 @@ def _interpolate_shard(
   """`_interpolate` of one shard, called inside a `shard_map`.
 
   Args:
-    values: per source, the shard's [channel, level, lon, lat] block.
+    values: per source, the shard's [channel, level, lon, lat] block. If the
+      source has one more level than the queries, its last one comes last.
     queries: the shard's `(lon, sin_lat, sigma)`.
     make_sources: function from `values` with halos to a list of `_Source`.
     grid: the horizontal grid.
@@ -2627,45 +2690,49 @@ def _interpolate_shard(
     # The kernel relies on longitude being periodic, so every shard along 'x'
     # interpolates all longitudes.
     queries = [lax.all_gather(q, 'x', axis=1, tiled=True) for q in queries]
+  queries = [q[:, : grid.longitude_nodes] for q in queries]
 
   # Latitude rows `first_row - lat_halo` to `first_row + num_rows + lat_halo`.
   lat_halo = lat_shift + lagrange_interpolation.HALO_WIDTH
   # Levels `first_level - level_halo` to
   # `first_level + num_levels + level_halo`.
   level_halo = _level_halo(level_shift) if z_shards > 1 else 0
-  first_row, first_level = 0, 0
+  first_row = lax.axis_index('y') * num_rows
+  first_level = lax.axis_index('z') * num_levels if z_shards > 1 else 0
+  pad_lon, pad_lat = grid.nodal_padding
   extended = []
   for x in values:
-    total_levels = x.shape[1] * z_shards
-    x, first_row, origin = (
+    x, _, origin = (
         semi_lagrangian_matmul._gather_longitude_and_lat_halo(  # pylint: disable=protected-access
             x, grid, lat_shift, x_shards
         )
     )
-    if isinstance(origin, int):  # All rows: the halo doesn't fit in a shard.
+    if isinstance(origin, int):
+      # All rows: the halo doesn't fit in a shard, or there is padding.
       x = _slice_with_edges(
-          x, 3, first_row - lat_shift, num_rows + 2 * lat_halo, lat_shift
+          x,
+          3,
+          first_row - lat_shift,
+          num_rows + 2 * lat_halo,
+          lat_shift + pad_lat,
       )
-    halo = 0
     if z_shards > 1:
-      x, first_level, _, halo = semi_lagrangian_matmul._gather_z_with_halo(  # pylint: disable=protected-access
-          x,
-          z_shards=z_shards,
-          n_src=total_levels,
-          n_src_padded=total_levels,
-          n_query=num_levels * z_shards,
-          n_query_loc=num_levels,
-          max_vertical_shift=level_shift,
-      )
-    if level_halo and not halo:  # All levels, likewise.
-      x = _slice_with_edges(
-          x,
-          1,
-          first_level - level_halo,
-          num_levels + 2 * level_halo,
-          level_halo,
-      )
+      x = _add_level_halo(x, level_halo, num_levels, z_shards)
     extended.append(x)
+
+  rows = first_row + jnp.arange(num_rows, dtype=jnp.int32)
+  if pad_lat:
+    # Rows of padding have no meaningful queries. Points that don't move are
+    # fast.
+    lon, sin_lat, sigma = queries
+    is_padding = rows >= grid.latitude_nodes
+    rows = jnp.minimum(rows, grid.latitude_nodes - 1)
+    lon_nodes, sin_lat_nodes = (
+        jnp.asarray(x, lon.dtype) for x in _physical_nodes(grid)
+    )
+    lon = jnp.where(is_padding, lon_nodes[:, jnp.newaxis], lon)
+    sin_lat = jnp.where(is_padding, sin_lat_nodes[rows], sin_lat)
+    queries = lon, sin_lat, sigma
 
   # The halo levels take part in the kernel's register layout, so they are
   # interpolated too, at the departure points of the nearest level.
@@ -2674,7 +2741,6 @@ def _interpolate_shard(
   all_levels = num_levels * z_shards
   levels = first_level - level_halo + jnp.arange(queries[0].shape[0])
   levels = jnp.clip(levels, 0, all_levels - 1).astype(jnp.int32)
-  rows = first_row + jnp.arange(num_rows, dtype=jnp.int32)
 
   block = _Block(rows, levels, row_origin=-lat_halo)
   kwargs = dict(order=order, lat_shift=lat_shift, level_shift=level_shift)
@@ -2684,6 +2750,7 @@ def _interpolate_shard(
       and x_shards == z_shards == 1
       and level_shift is not None
       and num_rows >= _SHARED_POLAR_ROWS > 0
+      and not pad_lat
       # Slabs would have other registers than the ones that shards take.
       and len(
           _slabs(sources, num_levels, grid, order, lat_shift, level_shift)
@@ -2695,6 +2762,8 @@ def _interpolate_shard(
     )
   results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
   results = [r[:, level_halo : level_halo + num_levels] for r in results]
+  if pad_lon:
+    results = [_pad_nodes(r, pad_lon, 0) for r in results]
   if x_shards > 1:
     start = lax.axis_index('x') * num_lons
     results = [
@@ -2733,7 +2802,10 @@ def _interpolate(
   queries = [lon, sin_lat, sigma]
   mesh = semi_lagrangian_matmul.spatial_mesh(grid)
   if mesh is None:
-    queries = [_pin_nodal_layout(q) for q in queries]
+    queries = [
+        _pin_nodal_layout(q[..., : grid.longitude_nodes, : grid.latitude_nodes])
+        for q in queries
+    ]
     block = _Block(
         rows=np.arange(grid.latitude_nodes, dtype=np.int32),
         levels=np.arange(lon.shape[0], dtype=np.int32),
@@ -2749,7 +2821,9 @@ def _interpolate(
         for s in sources
     ]
     results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
-    return [_pin_nodal_layout(x) for x in results]
+    return [
+        _pad_nodes(_pin_nodal_layout(x), *grid.nodal_padding) for x in results
+    ]
 
   z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
   if max_vertical_shift is None and lon.shape[0] == 1:
@@ -2757,8 +2831,19 @@ def _interpolate(
   query_spec = P(z_axis, 'x', 'y')
   value_spec = P(None, z_axis, 'x', 'y')
   constants = [(s.nodes, s.reference) for s in sources]
+  # Fields on the boundaries of the levels have one more level than can be split.
+  # Every shard gets it.
+  num_levels = lon.shape[0]
+  if z_axis is None:
+    values = [(s.values,) for s in sources]
+  else:
+    values = [
+        (s.values[:, :num_levels], s.values[:, num_levels:]) for s in sources
+    ]
 
   def function(values, queries, constants):
+    values = [jnp.concatenate(x, axis=1) for x in values]
+
     def make_sources(values):
       return [
           dataclasses.replace(s, values=x, nodes=nodes, reference=reference)
@@ -2774,7 +2859,7 @@ def _interpolate(
       function,
       mesh=mesh,
       in_specs=(
-          [value_spec] * len(sources),
+          [(value_spec, P(None, None, 'x', 'y'))[: len(x)] for x in values],
           [query_spec] * 3,
           jax.tree.map(lambda _: P(), constants),
       ),
@@ -2785,7 +2870,7 @@ def _interpolate(
       # are sharded along all axes of the mesh, and so are its inputs except
       # for the constants, which are not differentiated.
       check_vma=False,
-  )([s.values for s in sources], queries, constants)
+  )(values, queries, constants)
 
 
 class UnsupportedError(ValueError):
@@ -2820,7 +2905,7 @@ def _check_supported(
           grid,
           order,
           lat_shift,
-          grid.latitude_nodes // (mesh.shape['y'] if mesh else 1),
+          grid.nodal_shape[1] // (mesh.shape['y'] if mesh else 1),
       )
       return layout is not None
     level_shift = lagrange_interpolation.effective_window_shift(
@@ -2828,6 +2913,7 @@ def _check_supported(
     )
     if z_shards > 1:
       levels += 2 * _level_halo(level_shift)
+    levels = max(levels, _SUBLANES)
     slabs = _slabs(sources, levels, grid, order, lat_shift, level_shift)
     return slabs is not None
 
@@ -2835,22 +2921,15 @@ def _check_supported(
     reason = 'the platform is not a TPU'
   elif any(x.dtype != jnp.float32 for x in arrays):
     reason = 'not all inputs are float32'
-  elif grid.nodal_padding != (0, 0):
-    reason = (
-        'the nodal grid is padded: use a number of latitudes that is divisible '
-        'among shards and nodal_shape_multiple=1'
-    )
-  elif vertical and any(s.values.shape[1] % z_shards for s in sources):
-    reason = 'the levels of the fields are not divisible among shards'
-  elif (vertical and num_levels < _SUBLANES) or num_levels % z_shards:
-    reason = f'{num_levels} levels are too few, or not divisible among shards'
+  elif num_levels % z_shards:
+    reason = f'{num_levels} levels are not divisible by {z_shards} shards'
   elif grid.longitude_nodes < 32 or grid.latitude_nodes < max(
       16, 2 * lat_shift + 4
   ):
     reason = f'the grid is too small for a window of {lat_shift} cells'
   elif (
       2 * lat_shift + 4 > _MAX_RING_ROWS
-      or grid.latitude_nodes + 4 * (2 * lat_shift + 4) > _MAX_STEPS
+      or grid.nodal_shape[1] + 4 * (2 * lat_shift + 4) > _MAX_STEPS
   ):
     reason = 'the grid has too many latitudes'
   elif not fits():
@@ -2879,9 +2958,10 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Raises `UnsupportedError` on platforms other than TPU, on a grid with nodal
-  padding, for dtypes other than float32, for fewer than 8 levels and for windows
-  that are too large for the grid or the kernel's scratch memory.
+  Raises `UnsupportedError` on platforms other than TPU, for dtypes other than
+  float32, and for windows that are too large for the grid or the kernel's
+  scratch memory. Values in the padding of the nodal grid
+  are arbitrary.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start

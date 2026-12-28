@@ -123,6 +123,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
   @parameterized.parameters(
       # Partly filled registers, padded levels.
       dict(vertical_order='linear', n_lon=96, levels=11, shift=1),
+      # Fewer levels than a register has.
+      dict(levels=4, shift=1),
       # Several longitudes per lane and levels per sublane.
       dict(n_lon=320, levels=16, n_lat=16),
       # Displacements beyond the window are clamped.
@@ -589,7 +591,6 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       np.testing.assert_allclose(a, b, atol=tolerance)
 
   @parameterized.named_parameters(
-      ('few_levels', 32, 4, 2, 2, 'levels are too few'),
       ('small_grid', 16, 8, 7, 2, 'grid is too small'),
       ('tall_window', 32, 60, 14, 30, 'scratch memory'),
   )

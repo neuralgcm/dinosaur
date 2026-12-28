@@ -29,6 +29,7 @@ from dinosaur import lagrange_interpolation
 from dinosaur import primitive_equations
 from dinosaur import scales
 from dinosaur import semi_lagrangian
+from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax.numpy as jnp
 import numpy as np
@@ -117,11 +118,26 @@ def displacements(
       max_vertical_shift=None,
       interpolation_method='gather',
   )
-  departure = unlimited.departure_points(
-      unlimited.nodal_velocities(state), dt
-  ).full
-  grid = equation.coords.horizontal
-  centers = primitive_equations.transport_vertical_nodes(equation).centers
+  departure = unlimited.departure_points(unlimited.nodal_velocities(state), dt)
+  return _in_cells(
+      departure.full,
+      equation.coords.horizontal,
+      primitive_equations.transport_vertical_nodes(equation).centers,
+      equation.max_lat_shift,
+      primitive_equations.resolve_max_vertical_shift(equation),
+      equation.interpolation_order,
+  )
+
+
+def _in_cells(
+    departure: semi_lagrangian.DeparturePoints,
+    grid: spherical_harmonic.Grid,
+    centers: np.ndarray,
+    max_lat_shift: int | None,
+    max_vertical_shift: int | None,
+    order: str = 'cubic',
+) -> dict[str, jnp.ndarray]:
+  """The results of `displacements`, from departure points without limits."""
   latitudes = np.asarray(grid.latitudes)[: grid.latitude_nodes]
   lat = jnp.arcsin(jnp.clip(departure.sin_lat, -1, 1))
   sigma = departure.sigma
@@ -140,11 +156,9 @@ def displacements(
       np.arange(num_levels)[:, np.newaxis, np.newaxis],
   )
   result = {'lat': rows.max(), 'vertical': levels.max(axis=(1, 2))}
-  max_lat_shift = equation.max_lat_shift
-  max_vertical_shift = primitive_equations.resolve_max_vertical_shift(equation)
   if max_lat_shift is not None:
     lo, hi = lagrange_interpolation.lat_clamp_bounds(
-        grid, max_lat_shift, equation.interpolation_order, lat.dtype
+        grid, max_lat_shift, order, lat.dtype
     )
     clamped = ((lat < lo) | (lat > hi))[..., : latitudes.size]
     result['lat_limit'] = jnp.asarray(max_lat_shift)

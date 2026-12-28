@@ -43,17 +43,20 @@ _NUM_DEVICES = 8
 try:
   chex.set_n_cpu_devices(_NUM_DEVICES)  # at top level for standalone pytest
 except RuntimeError:
-  pass  # The backend was initialized before; `setUp` checks the devices.
+  pass  # The backend was initialized before; `_sharded` checks the devices.
 
 
-def _sharded(grid, z, x, y):
+def _sharded(grid, z, x, y, nodal_shape_multiple=1):
+  if len(jax.devices()) < z * x * y:
+    raise absltest.unittest.SkipTest(f'needs {z * x * y} devices')
   devices = np.array(jax.devices()[: z * x * y]).reshape((z, x, y))
   mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
   return dataclasses.replace(
       grid,
       spmd_mesh=mesh,
       spherical_harmonics_impl=functools.partial(
-          spherical_harmonic.FastSphericalHarmonics, nodal_shape_multiple=1
+          spherical_harmonic.FastSphericalHarmonics,
+          nodal_shape_multiple=nodal_shape_multiple,
       ),
   )
 
@@ -103,8 +106,6 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    if len(jax.devices()) < _NUM_DEVICES:
-      self.skipTest(f'needs {_NUM_DEVICES} devices')
     semi_lagrangian_pallas_test.set_up_kernel(self)
 
   def _assert_close(self, actual, expected, rtol=1e-5):
@@ -147,6 +148,50 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       )
 
     self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
+
+  @parameterized.parameters(
+      # No mesh, but padding of both axes.
+      dict(z=1, x=1, y=1, multiple=3),
+      # The last shard has some padding, or nothing else.
+      dict(z=1, x=1, y=2, multiple=9),
+      dict(z=2, x=1, y=3, multiple=8),
+      dict(z=1, x=2, y=2, multiple=3),
+  )
+  def test_padding(self, z, x, y, multiple):
+    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    padded = _sharded(grid, z, x, y, multiple)
+    if z * x * y == 1:
+      padded = dataclasses.replace(padded, spmd_mesh=None)
+    padding = padded.nodal_padding
+    self.assertGreater(max(padding), 0)
+    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+        grid, 16, 1, cells=2.5
+    )
+    weights = np.random.default_rng(2).standard_normal(fields.shape)
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def run(padding, fields, *queries):
+      def pad(x):
+        return semi_lagrangian_pallas._pad_nodes(x, *padding)
+
+      def function(fields, *queries):
+        out = _interpolate(
+            pad(fields),
+            padded if any(padding) else grid,
+            *(pad(q) for q in queries),
+            levels=16,
+            limited=True,
+        )
+        return out[..., :32, :16]
+
+      values, vjp = jax.vjp(function, fields, *queries)
+      return values, vjp(jnp.asarray(weights, fields.dtype))
+
+    self._assert_close(
+        run(padding, fields, *queries),
+        run((0, 0), fields, *queries),
+        rtol=5e-5,
+    )
 
   def test_shared_polar_rows(self):
     grid = _sharded(semi_lagrangian_pallas_test._grid(32, 16), 1, 1, 4)
@@ -229,26 +274,41 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
     self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
 
-  def test_midpoint_winds(self):
+  @parameterized.parameters(
+      dict(z=1, y=2, levels=9),
+      # Fewer levels than a register has.
+      dict(z=1, y=1, levels=5),
+      dict(z=2, y=2, levels=16),
+      # Fewer levels per shard than the halo has.
+      dict(z=4, y=1, levels=12),
+  )
+  def test_midpoint_winds(self, z, y, levels):
     grid = semi_lagrangian_pallas_test._grid(32, 16)
     fields, queries, _ = semi_lagrangian_pallas_test._setup(
-        grid, 9, 3, cells=1.5
+        grid, levels, 3, cells=1.5
     )
-    sigma_dot = jnp.concatenate([fields[0], fields[0, :1]]) / 30
+    sigma_dot = jnp.concatenate([fields[0], fields[1, :1]]) / 30
 
     def run(grid):
-      return jax.jit(
-          lambda *args: semi_lagrangian_pallas.interpolate_3d_wind_and_sigma_dot(
-              *args[:2],
-              grid,
-              *args[2:],
-              *semi_lagrangian_pallas_test._nodes(9),
-              max_lat_shift=1,
-              max_vertical_shift=1,
-          )
-      )(fields, sigma_dot, *queries)
+      def function(*args):
+        return semi_lagrangian._interpolate_3d_wind_and_sigma_dot(
+            *args[:2],
+            grid,
+            *args[2:],
+            *semi_lagrangian_pallas_test._nodes(levels),
+            method='pallas',
+            max_lat_shift=1,
+            max_vertical_shift=1,
+        )
 
-    self._assert_close(run(_sharded(grid, 1, 1, 2)), run(grid))
+      @jax.jit
+      def values_and_gradients(*args):
+        values, vjp = jax.vjp(function, *args)
+        return values, vjp(values)
+
+      return values_and_gradients(fields, sigma_dot, *queries)
+
+    self._assert_close(run(_sharded(grid, z, 1, y)), run(grid), rtol=5e-5)
 
 
 if __name__ == '__main__':
