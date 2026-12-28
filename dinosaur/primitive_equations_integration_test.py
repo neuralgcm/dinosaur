@@ -896,11 +896,15 @@ class IntegrationTest(parameterized.TestCase):
   def test_semi_lagrangian_step_with_batch_only_mesh(self):
     """A mesh that shards no spatial axis leaves the model step as it is."""
     physics_specs = units.SimUnits.from_si()
+    # By default, GPUs use FFTs only without a mesh.
+    harmonics = functools.partial(
+        spherical_harmonic.FastSphericalHarmonics, fourier_method='matmul'
+    )
 
     def build(mesh):
       coords = coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T21(
-              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+              spherical_harmonics_impl=harmonics,
               radius=physics_specs.radius,
           ),
           sigma_coordinates.SigmaCoordinates.equidistant(8),
@@ -946,9 +950,12 @@ class IntegrationTest(parameterized.TestCase):
           time_integration.semi_lagrangian_crank_nicolson_rk2(eq, dt)
       )(x)
 
+    # Other platforms compile the two programs differently, and divergence is
+    # sensitive to rounding.
+    range_tol = 1e-5 if jax.default_backend() == 'cpu' else 1e-2
     assert_states_close(
         step(batch_equation, batch_state), step(equation, state),
-        range_tol=1e-4,
+        range_tol=range_tol,
     )
 
   def test_semi_lagrangian_platform_follows_the_mesh(self):
