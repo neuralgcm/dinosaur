@@ -239,10 +239,6 @@ def _below(order: str) -> int:
   return 1 if order == 'cubic' else 0
 
 
-def _round_up(x: int, multiple: int) -> int:
-  return -(-x // multiple) * multiple
-
-
 def _pin_layout(x: jax.Array, contiguous_axis: int = -1) -> jax.Array:
   """Asks XLA to store `x`, and its cotangent, with one axis contiguous.
 
@@ -1812,7 +1808,8 @@ class _Kernel(_Primitive):
         for n, (x, d) in enumerate(zip(args, dims))
     ]
     batch_axes = self.batch_axes + (tables_have_it,)
-    return self.bind(self.name, *args, batch_axes=batch_axes), 0
+    out = self.bind(self.name, *args, batch_axes=batch_axes)
+    return out, jax.tree.map(lambda _: 0, out)
 
   def jvp(self, primals, tangents):
     is_zero = lambda t: isinstance(t, hijax.Zero)
@@ -2861,7 +2858,7 @@ def _check_supported(
     return slabs is not None
 
   if not has_limits:
-    reason = 'it needs limits on the displacements'
+    reason = 'it needs max_lat_shift, and max_vertical_shift in 3-D'
   elif any(q.shape != (num_levels, *grid.nodal_shape) for q in queries):
     reason = 'it needs a query for every point and level of the fields'
   elif any(x.dtype != jnp.float32 for x in arrays):
@@ -2878,7 +2875,12 @@ def _check_supported(
   ):
     reason = 'the grid has too many latitudes'
   elif not fits():
-    reason = 'the limits on displacements are too large for the on-chip memory'
+    reason = (
+        f'{grid.longitude_nodes} longitudes, {num_levels} levels and limits of '
+        f'{max_lat_shift} latitudes and {max_vertical_shift} levels need more '
+        f'than the {_scratch_bytes() / 2**20:.0f} MiB of on-chip memory that it '
+        'may use on this TPU'
+    )
   else:
     return
   raise ValueError(

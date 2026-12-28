@@ -49,9 +49,6 @@ except ImportError as e:  # JAX is too old.
 # such a field changes by a few standard deviations.
 _TOLERANCE = 1e-4
 
-# The Pallas interpreter of older versions takes minutes to trace the kernel.
-_MIN_JAX_VERSION = (0, 7)
-
 _TINY = dict(longitude_wavenumbers=11, total_wavenumbers=12)
 
 
@@ -110,8 +107,6 @@ def _setup(grid, levels, channels, *, cells=1.0, seed=0):
 
 def set_up_kernel(test):
   """Makes `test` run the kernel, off TPU in the Pallas interpreter."""
-  if jax.default_backend() != 'tpu' and jax.__version_info__ < _MIN_JAX_VERSION:
-    test.skipTest('the Pallas interpreter of this version of JAX is too slow')
   test.enter_context(
       mock.patch.object(semi_lagrangian_pallas, '_INTERPRET', True)
   )
@@ -624,15 +619,23 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
   def test_needs_limits(self):
     grid = _grid(32, 16)
     fields, queries, nodes = _setup(grid, 8, 1)
-    with self.assertRaisesRegex(ValueError, 'needs limits'):
+    with self.assertRaisesRegex(ValueError, 'needs max_lat_shift'):
       semi_lagrangian.interpolate_3d(
           fields, grid, *queries, nodes, method='pallas', max_lat_shift=None
       )
     interpolator = semi_lagrangian.GridInterpolator(
         grid, method='pallas', max_lat_shift=None
     )
-    with self.assertRaisesRegex(ValueError, 'needs limits'):
+    with self.assertRaisesRegex(ValueError, 'needs max_lat_shift'):
       interpolator(fields[0], *queries[:2])
+
+  def test_needs_a_query_for_each_point(self):
+    grid = _grid(32, 16)
+    fields, (lon, sin_lat, sigma), nodes = _setup(grid, 8, 1)
+    with self.assertRaisesRegex(ValueError, 'every point and level'):
+      semi_lagrangian.interpolate_3d(
+          fields, grid, lon[:4], sin_lat[:4], sigma[:4], nodes, method='pallas'
+      )
 
 
 class SelectionTest(absltest.TestCase):

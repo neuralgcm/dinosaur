@@ -165,12 +165,12 @@ def level_clamp_bounds(
 ) -> tuple[jax.Array, jax.Array]:
   """Vertical clamp of grid-aligned queries, per arrival level.
 
-  Query level `q` arrives at node level `k = min(q, len(nodes) - 1)` (as in
-  the windows). Its bracketing cell is limited to `[k - S, k + S]`
-  (S = `max(1, max_vertical_shift)`), intersected with the `len(nodes) - 1`
-  cells; so σ is clamped to `[nodes[lo_k], nodes[hi_k + 1])`, closed at the
-  top when `hi_k + 1` is the last node (where σ is clipped anyway). The node
-  values are those of `nodes` cast to `dtype`, as in the stencil builder.
+  Query level `q` arrives at node level `k = min(q, len(nodes) - 1)`. Its
+  bracketing cell is limited to `[k - S, k + S]` (S = `max(1,
+  max_vertical_shift)`), intersected with the `len(nodes) - 1` cells; so σ is
+  clamped to `[nodes[lo_k], nodes[hi_k + 1])`, closed at the top when `hi_k + 1`
+  is the last node (where σ is clipped anyway). The node values are those of
+  `nodes` cast to `dtype`, as in the stencil builder.
 
   As in `lat_clamp_bounds` the limit is on the bracketing cell, which keeps
   the vertical windows a fixed set of levels around `k`: cell `k` starts at
@@ -678,14 +678,6 @@ def cell_bounds_2d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
   hi = jnp.maximum(f_buf, f_next_lon)
   lo = jnp.minimum(lo[..., :-1], lo[..., 1:])
   hi = jnp.maximum(hi[..., :-1], hi[..., 1:])
-  return lo, hi
-
-
-def cell_bounds_3d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
-  """Bracketing-cell (min, max) of 2✕2✕2 on [C, L_buf, N_lon, N_lat_buf]."""
-  lo, hi = cell_bounds_2d(f_buf)
-  lo = jnp.minimum(lo[:, :-1, :, :], lo[:, 1:, :, :])
-  hi = jnp.maximum(hi[:, :-1, :, :], hi[:, 1:, :, :])
   return lo, hi
 
 

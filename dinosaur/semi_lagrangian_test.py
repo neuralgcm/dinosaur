@@ -656,32 +656,20 @@ class InterpolationTest(parameterized.TestCase):
     )
     self.assertEqual(plain.low_order_scalars.shape, (0,) + shape)
     np.testing.assert_allclose(plain.scalars, actual.scalars, **tol)
+    transport = functools.partial(
+        semi_lagrangian.transport_wind_and_scalars,
+        departure=departure,
+        vertical=coords.vertical,
+        interpolator=interpolator(),
+    )
     with self.assertRaisesRegex(ValueError, 'expected scalars of shape'):
-      semi_lagrangian.transport_wind_and_scalars(
-      u, v, scalars[0], departure, coords.vertical, interpolator()
-      )
+      transport(u, v, scalars[0])
     with self.assertRaisesRegex(ValueError, 'limited_scalar_start'):
-      semi_lagrangian.transport_wind_and_scalars(
-      u,
-      v,
-      scalars,
-      departure,
-      coords.vertical,
-      interpolator(),
-      limited_scalar_start=-1,
-      )
+      transport(u, v, scalars, limited_scalar_start=-1)
     with self.assertRaisesRegex(ValueError, 'low_order_scalar_start'):
-      semi_lagrangian.transport_wind_and_scalars(
-      u,
-      v,
-      scalars,
-      departure,
-      coords.vertical,
-      interpolator(),
-      low_order_scalar_start=-1,
-      )
+      transport(u, v, scalars, low_order_scalar_start=-1)
 
-  def test_unwindowed_linear_low_order_uses_unlimited_path(self):
+  def test_low_order_scalars_are_not_limited(self):
     """Unwindowed linear+limited transport keeps low_order_scalars unlimited."""
     coords = coordinate_systems.CoordinateSystem(
         spherical_harmonic.Grid.T21(),
@@ -804,6 +792,33 @@ class InterpolationTest(parameterized.TestCase):
       # Padded entries must remain strictly zero.
       np.testing.assert_array_equal(a[:, 68:, :], 0.0)
       np.testing.assert_array_equal(a[:, :, 34:], 0.0)
+
+  def test_no_channels_or_points(self):
+    grid = spherical_harmonic.Grid.T21()
+    centers = sigma_coordinates.SigmaCoordinates.equidistant(6).centers
+    points = jnp.zeros((3, 6, *grid.nodal_shape), jnp.float32)
+    fields = jnp.zeros((4, 6, *grid.nodal_shape), jnp.float32)
+    interpolate = functools.partial(
+        semi_lagrangian._interpolate_3d_mixed,
+        grid=grid,
+        sigma_nodes=centers,
+        trilinear_channel_start=1,
+    )
+    for num_channels, points in ((0, points), (4, points[:, :0])):
+      lon, sin_lat, sigma = points
+      out, low_order = interpolate(
+          fields[:num_channels], lon=lon, sin_lat=sin_lat, sigma=sigma
+      )
+      self.assertEqual(out.shape, (num_channels, *lon.shape))
+      self.assertEqual(low_order.shape, (max(num_channels - 1, 0), *lon.shape))
+
+  def test_field_of_wrong_shape(self):
+    grid = spherical_harmonic.Grid.T21()
+    centers = sigma_coordinates.SigmaCoordinates.equidistant(6).centers
+    field = jnp.zeros((2, 3, 5, *grid.nodal_shape), jnp.float32)
+    message = r'\[\.\.\., 6, 64, 32\]; got \(2, 3, 5, 64, 32\)'
+    with self.assertRaisesRegex(ValueError, message):
+      semi_lagrangian.interpolate_3d(field, grid, *field[0], centers)
 
   def test_unknown_method(self):
     with self.assertRaisesRegex(ValueError, 'unknown interpolation method'):

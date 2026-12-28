@@ -325,7 +325,10 @@ def _interpolate_2d_multi(
 
 @dataclasses.dataclass(frozen=True)
 class GridInterpolator:
-  """Interpolates nodal fields on the sphere at arbitrary points.
+  """Interpolates nodal fields on the sphere.
+
+  The points can be arbitrary, except with the 'pallas' method, the default on
+  TPU, which needs one point for each node of the grid.
 
   Interpolation is a tensor-product Lagrange rule: uniform in longitude
   (with periodic wrapping) and on the actual Gaussian node latitudes (with
@@ -430,6 +433,17 @@ def _interpolate_horizontal_dispatched(
   )[0]
 
 
+def _check_field_shape(
+    field: jax.Array, grid: spherical_harmonic.Grid, sigma_nodes: Array
+) -> None:
+  expected = (len(sigma_nodes), *grid.nodal_shape)
+  if field.shape[-3:] != expected:
+    raise ValueError(
+        f'expected fields of shape [..., {", ".join(map(str, expected))}]; got '
+        f'{field.shape}'
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -499,9 +513,11 @@ def interpolate_3d(
     method: 'gather', 'pallas' or None, which selects 'pallas' on TPU and
       'gather' on other platforms. 'gather' reads the stencil points directly,
       which is slow on TPU. 'pallas' is a kernel for TPU. It needs float32,
-      grid-aligned queries and both of the limits below, and raises an error
-      otherwise. Both methods evaluate the same (clamped) queries and agree to
-      rounding.
+      grid-aligned queries, both of the limits below, and levels that are
+      divisible by the shards of the grid along 'z', and raises an error
+      otherwise. TPUs before v5 have so little on-chip memory that fine grids
+      or many levels do not fit, which is an error too. Both methods evaluate
+      the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -535,6 +551,7 @@ def interpolate_3d(
     Interpolated values of shape `(*channels, *lon.shape)`.
   """
   field = jnp.asarray(field)
+  _check_field_shape(field, grid, sigma_nodes)
   channel_shape = field.shape[:-3]
   out, _ = _interpolate_3d_mixed(
       field.reshape((math.prod(channel_shape),) + field.shape[-3:]),
@@ -600,11 +617,7 @@ def _interpolate_3d_mixed(
         f'{vertical_order} vertical interpolation requires at least'
         f' {min_levels} levels'
     )
-  if fields_4d.shape[1:] != (len(sigma_nodes), *grid.nodal_shape):
-    raise ValueError(
-        f'expected fields of shape [..., {len(sigma_nodes)}, '
-        f'{grid.nodal_shape[0]}, {grid.nodal_shape[1]}]; got {fields_4d.shape}'
-    )
+  _check_field_shape(fields_4d, grid, sigma_nodes)
   num_channels = fields_4d.shape[0]
   limited_start = min(num_channels, max(0, limited_channel_start))
   if num_channels == 0 or lon.size == 0:
