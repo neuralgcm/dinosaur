@@ -2433,12 +2433,27 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
         )
         equation, _, _, _ = self._hybrid_setup(levels)
         self.assertEqual(equation.max_lat_shift, 2)
-        self.assertEqual(equation.max_vertical_shift, expected)
+        self.assertEqual(
+            primitive_equations._max_vertical_shift(equation), expected
+        )
         changed = dataclasses.replace(
             equation, max_lat_shift=1, max_vertical_shift=None
         )
         self.assertEqual(changed.max_lat_shift, 1)
-        self.assertIsNone(changed.max_vertical_shift)
+        self.assertIsNone(primitive_equations._max_vertical_shift(changed))
+        # 'auto' follows the levels.
+        coarse, _, ref_temps, _ = self._hybrid_setup(
+            hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
+                8, p_top=10.0
+            )
+        )
+        changed = dataclasses.replace(
+            equation, coords=coarse.coords, reference_temperature=ref_temps
+        )
+        self.assertEqual(
+            primitive_equations._max_vertical_shift(changed),
+            primitive_equations._max_vertical_shift(coarse),
+        )
 
   def test_displacements(self):
     levels = hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(

@@ -179,10 +179,10 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       actual = semi_lagrangian_pallas._divide_column(column, num_p)
       np.testing.assert_array_equal(actual, np.arange(512 * num_p) // num_p)
 
-  @parameterized.parameters(3, 4, 7, 8, 10, 21, 200)
+  @parameterized.parameters(3, 4, 7, 8, 10, 21, 250)
   def test_ring_row(self, window_rows):
     layout = mock.Mock(ring_rows=window_rows)
-    steps = np.arange(4096, dtype=np.int32)
+    steps = np.arange(semi_lagrangian_pallas._MAX_STEPS, dtype=np.int32)
     actual = semi_lagrangian_pallas._KernelLayout.ring_row(layout, steps)
     np.testing.assert_array_equal(actual, steps % window_rows)
 
@@ -299,6 +299,8 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       # Many queries are clamped in latitude and height.
       dict(testcase_name='clamped', n_lon=64, cells=4),
       dict(testcase_name='limiter', limiter='quasi_monotone', trilinear=True),
+      # The ring has 10 rows.
+      dict(testcase_name='wide_window', shift=3),
       # The adjoint takes a call for each channel.
       dict(testcase_name='little_memory', scratch_kib=3050, num_calls=2),
       # Fewer longitudes can take the fast path, too.

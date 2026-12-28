@@ -2075,18 +2075,25 @@ def _transport_vertical_nodes(
   return equation._vertical_nodes
 
 
-def _resolve_limits(
+def _max_vertical_shift(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> int | None:
+  """The vertical limit in levels, also if the equation has 'auto'."""
+  if equation.max_vertical_shift != 'auto':
+    return equation.max_vertical_shift
+  centers = _transport_vertical_nodes(equation).centers
+  return semi_lagrangian.default_max_vertical_shift(centers)
+
+
+def _validate_limits(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
 ) -> None:
-  """Validates the limits, and sets a vertical one that is 'auto' in levels."""
-  if equation.max_vertical_shift == 'auto':
-    centers = _transport_vertical_nodes(equation).centers
-    equation.max_vertical_shift = semi_lagrangian.default_max_vertical_shift(
-        centers
-    )
-  for name in ('max_lat_shift', 'max_vertical_shift'):
-    semi_lagrangian.validate_window_shift(name, getattr(equation, name))
+  semi_lagrangian.validate_window_shift('max_lat_shift', equation.max_lat_shift)
+  semi_lagrangian.validate_window_shift(
+      'max_vertical_shift', _max_vertical_shift(equation)
+  )
 
 
 def _semi_lagrangian_departure_points(
@@ -2111,7 +2118,7 @@ def _semi_lagrangian_departure_points(
           initial_guess=None if no_guess else initial_guess.full,
           method=equation.interpolation_method,
           max_lat_shift=equation.max_lat_shift,
-          max_vertical_shift=equation.max_vertical_shift,
+          max_vertical_shift=_max_vertical_shift(equation),
       ),
       horizontal=semi_lagrangian.horizontal_departure_points(
           velocities.u_mean,
@@ -2140,7 +2147,7 @@ def semi_lagrangian_limits(
 
   Args:
     equation: the semi-Lagrangian equation, whose own limits are ignored.
-    dt: time step.
+    dt: time step, which must be known when tracing.
     max_meridional_wind: largest wind in latitude.
     max_pressure_velocity: largest vertical velocity at a surface pressure of
       1000 hPa. It decreases towards the top and bottom of the atmosphere (see
@@ -2157,7 +2164,7 @@ def semi_lagrangian_limits(
       raise ValueError(f'expected a quantity in units like {unit}: {speed}')
     if not speed.magnitude > 0:
       raise ValueError(f'speeds must be positive: {speed}')
-  dt = abs(dt)
+  dt = abs(float(dt))
   specs, grid = equation.physics_specs, equation.coords.horizontal
   # Sharded grids can have padding after the last latitude.
   spacing = np.diff(np.asarray(grid.latitudes)[: grid.latitude_nodes]).min()
@@ -2212,7 +2219,7 @@ def semi_lagrangian_displacements(
       equation.coords.horizontal,
       _transport_vertical_nodes(equation).centers,
       equation.max_lat_shift,
-      equation.max_vertical_shift,
+      _max_vertical_shift(equation),
       equation.interpolation_order,
   )
 
@@ -2322,7 +2329,7 @@ def _transport_winds_temperature_and_tracers(
   grid = equation.coords.horizontal
   options = dict(
       vertical_order=equation.vertical_interpolation_order,
-      max_vertical_shift=equation.max_vertical_shift,
+      max_vertical_shift=_max_vertical_shift(equation),
   )
   wind_options = dict(
       planetary_rotation_rate=equation._planetary_rotation_rate, **options
@@ -2416,7 +2423,7 @@ def _transport_winds_temperature_and_tracers(
         vertical_nodes,
         interpolator(limited=False, order='linear'),
         vertical_order='linear',
-        max_vertical_shift=equation.max_vertical_shift,
+        max_vertical_shift=_max_vertical_shift(equation),
     )
   return u, v, temperature_variation, transported_tracers, low_order_tracers
 
@@ -2763,14 +2770,15 @@ class SemiLagrangianPrimitiveEquations(
       cells: departure points further from their arrival row are clamped to
       this window (and trajectory midpoints to half of it) on every
       interpolation method, and 'matmul' builds its stencils in it (see
-      `semi_lagrangian.interpolate_3d`). None disables the limit. Time steps
-      usually scale with the grid spacing, so the default of 2 suits all grids:
-      it allows for winds of 115 m/s with steps of 30 minutes and 104 km cells.
+      `semi_lagrangian.interpolate_3d`). None disables the limit. The
+      default of 2 allows for a wind of two cells per time step: 115 m/s with
+      steps of 30 minutes and cells of 104 km. Raise it for relatively longer
+      steps. `semi_lagrangian_limits` chooses it for a time step.
     max_vertical_shift: maximum vertical displacement per step, in levels,
-      with the same meaning (None disables the limit). 'auto' is replaced by
-      the number of levels in 180 hPa, which allows for 10 Pa/s with steps of
-      30 minutes: 6 of 32 or 13 of 64 of ECMWF's levels. See
-      `semi_lagrangian_limits` to choose the limits for a time step, and `semi_lagrangian_displacements` to compare them with a state.
+      with the same meaning (None disables the limit). 'auto' is the number of
+      levels in 180 hPa, which allows for 10 Pa/s with steps of 30 minutes: 6
+      of 32 or 13 of 64 of ECMWF's levels. `semi_lagrangian_displacements`
+      compares the displacements of a state with both limits, in cells.
   """
 
 
@@ -2806,7 +2814,7 @@ class SemiLagrangianPrimitiveEquations(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    _resolve_limits(self)
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
@@ -4447,7 +4455,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    _resolve_limits(self)
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:

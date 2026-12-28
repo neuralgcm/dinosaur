@@ -105,8 +105,8 @@ _REGISTER = (_SUBLANES, _LANES)
 _INTERPRET = False
 
 # On-chip memory (VMEM) of one kernel call, as a part of what a core of the TPU
-# has. Channels that do not fit are interpolated in turn, each call computing the
-# stencils again, so more memory is faster, but on v5e not beyond 80%.
+# has. Channels that do not fit are interpolated in turn, each call computing
+# the stencils again, so more memory is faster, but on v5e not beyond 80%.
 _VMEM_FRACTION = 0.8
 
 # The compiler's default limit, for TPUs that JAX does not know or that have no
@@ -116,8 +116,12 @@ _DEFAULT_SCRATCH_BYTES = 2**24
 # Overrides the above if not None: for tests.
 _SCRATCH_BYTES = None
 
-# Part of the scratch memory that kernels are planned to use.
+# Part of this memory that kernels are planned to use.
 _SCRATCH_FRACTION = 0.9
+
+# Largest numbers of steps and of rows in the ring for `ring_row`.
+_MAX_STEPS = 4096
+_MAX_RING_ROWS = 250
 
 # Largest number of levels to interpolate in one kernel call, including halos,
 # if not None: for tests.
@@ -618,7 +622,7 @@ class _KernelLayout:
     return self.window_rows
 
   def ring_row(self, step: jax.Array) -> jax.Array:
-    """`step % ring_rows` for steps in [0, 4096), without a slow division."""
+    """`step % ring_rows` without a slow division, up to `_MAX_STEPS`."""
     n = self.ring_rows
     return step - n * ((step * (2**20 // n + 1)) >> 20)
 
@@ -1301,7 +1305,8 @@ def _make_kernels(layout: _KernelLayout):
     spread_stencil(
         lat_refs, stencils, index + 1, lat0, num_lat, size, any_limited
     )
-    # Ring row of stencil row 0 of the arrival row, or `ring_rows` less.
+    # Ring row of stencil row 0 of the arrival row. A negative one counts from
+    # the end of the ring.
     row = layout.ring_row(step) - (layout.window_rows - 1)
     row += layout.lat_shift + _below(order)
 
@@ -1524,18 +1529,19 @@ def _ring_channels(layout: _KernelLayout, adjoint: bool) -> int:
   return max(available // (per_channel + spilled_per_channel), 0)
 
 
-def _fit_ring(layout: _KernelLayout, adjoint: bool) -> _KernelLayout:
-  """`layout` with the ring that needs the fewest kernel calls.
+def _ring_work(layout: _KernelLayout, adjoint: bool) -> float:
+  """Work of all channels, as a number of calls with a wide ring."""
+  if not _ring_channels(layout, adjoint):
+    return np.inf
+  # Rings with the fewest columns are much slower.
+  cost = 3 if layout.ring_shift == _RING_SHIFTS[-1] else 1
+  return cost * len(_channel_chunks(layout, adjoint))
 
-  Rings with fewer columns are slower, by about as much as a call. The one with
-  the fewest is much slower, so it is only for when no other fits.
-  """
+
+def _fit_ring(layout: _KernelLayout, adjoint: bool) -> _KernelLayout:
+  """`layout` with the ring that needs the least work, or else the widest."""
   layouts = [dataclasses.replace(layout, ring_shift=n) for n in _RING_SHIFTS]
-  fitting = [x for x in layouts[:-1] if _ring_channels(x, adjoint)]
-  # Of rings that need as many calls, this is the first.
-  return min(
-      fitting or layouts[-1:], key=lambda x: len(_channel_chunks(x, adjoint))
-  )
+  return min(layouts, key=lambda x: _ring_work(x, adjoint))
 
 
 def _channel_chunks(
@@ -2224,11 +2230,7 @@ def _slabs(
           sources, levels, grid, order, lat_shift, level_shift, num_rows=1
       )
       for adjoint in (False, True):
-        fitted = _fit_ring(layout, adjoint)
-        if _ring_channels(fitted, adjoint):
-          work += levels * len(_channel_chunks(fitted, adjoint))
-        else:
-          work = np.inf
+        work += levels * _ring_work(_fit_ring(layout, adjoint), adjoint)
     if work < (best[0] if best else np.inf):
       best = work, slabs
   return best and best[1]
@@ -2834,6 +2836,11 @@ def _is_supported(
       16, 2 * lat_shift + 4
   ):
     reason = f'the grid is too small for a window of {lat_shift} cells'
+  elif (
+      2 * lat_shift + 4 > _MAX_RING_ROWS
+      or grid.latitude_nodes + 4 * (2 * lat_shift + 4) > _MAX_STEPS
+  ):
+    reason = 'the grid has too many latitudes'
   elif not fits():
     reason = 'the windows are too large for the scratch memory of a TPU'
   else:

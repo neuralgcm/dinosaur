@@ -86,9 +86,9 @@ DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
 # Displacement in σ of the default vertical limit: 10 Pa/s for 30 minutes. This
-# is about twice what was found in forecasts from ERA5 whose surface pressure was
-# adjusted to the model's orography. Without that, vertical velocities reached 24
-# Pa/s in the first hours. Winds in latitude reached 66 m/s.
+# is about twice what was found in forecasts from ERA5 whose surface pressure
+# was adjusted to the model's orography. Without that, vertical velocities
+# reached 24 Pa/s in the first hours. Winds in latitude reached 66 m/s.
 _MAX_SIGMA_DISPLACEMENT = 0.18
 
 
@@ -294,7 +294,9 @@ def displacements_in_cells(
   rows = rows[..., : latitudes.size]
   num_levels = sigma.shape[0]
   levels = cells(
-      sigma, np.asarray(centers), np.arange(num_levels)[:, np.newaxis, np.newaxis]
+      sigma,
+      np.asarray(centers),
+      np.arange(num_levels)[:, np.newaxis, np.newaxis],
   )
   result = {'lat': rows.max(), 'vertical': levels.max(axis=(1, 2))}
   if max_lat_shift is not None:
