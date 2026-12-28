@@ -611,8 +611,9 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
         max_lat_shift=lat_shift,
         max_vertical_shift=level_shift,
     )
-    with self.assertWarnsRegex(UserWarning, message):
-      actual = interpolate(method='pallas')
+    with mock.patch.object(semi_lagrangian_pallas, '_SCRATCH_BYTES', 2**24):
+      with self.assertWarnsRegex(UserWarning, message):
+        actual = interpolate(method='pallas')
     np.testing.assert_array_equal(actual, interpolate(method='matmul'))
 
 
