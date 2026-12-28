@@ -256,10 +256,8 @@ def _pin_nodal_layout(x: jax.Array) -> jax.Array:
 
   The layouts inside the kernel's wrapper spread to the code around it if they
   are not stopped. With levels contiguous, which TPUs pad to multiples of 128,
-  arrays leave the on-chip memory and a time step takes 1.7 times as long.
-
-  Only the inputs are pinned. That is enough, and with the results pinned, too,
-  the compiler of libtpu 0.0.50 to 0.0.54 crashes on some time steps.
+  arrays leave the on-chip memory and a time step takes 1.7 times as long. So
+  both the inputs and the results of the kernel are pinned.
   """
   return _pin_layout(x, contiguous_axis=-2)
 
@@ -2747,7 +2745,8 @@ def _interpolate(
         )
         for s in sources
     ]
-    return _interpolate_slabs(sources, grid, *queries, block, **kwargs)
+    results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
+    return [_pin_nodal_layout(x) for x in results]
 
   z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
   if max_vertical_shift is None and lon.shape[0] == 1:
@@ -2765,7 +2764,8 @@ def _interpolate(
 
     values = [_pin_nodal_layout(x) for x in values]
     queries = [_pin_nodal_layout(q) for q in queries]
-    return _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+    results = _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+    return [_pin_nodal_layout(x) for x in results]
 
   return jax.shard_map(
       function,
