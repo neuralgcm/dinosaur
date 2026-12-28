@@ -2431,8 +2431,7 @@ def _transport_state(
   )
 
   # Only transform the changes. The errors of transforming whole fields would
-  # add up over many steps: in climate runs, transforms with `tensorfloat32`
-  # precision removed 19% of the moisture per year.
+  # add up over many steps, most of all with `tensorfloat32` precision.
   after = (u, v, temperature_variation, tuple(tracers[:num_modal]))
   u, v, temperature_variation, modal_tracers = jax.tree_util.tree_map(
       jnp.subtract, after, before

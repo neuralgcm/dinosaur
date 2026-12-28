@@ -338,9 +338,7 @@ def semi_lagrangian_crank_nicolson_rk2(
   The predictor averages `N(x)` over the two ends of the trajectory, as the
   corrector does. Taking all of it from the departure point is also second order
   for small steps, but much less accurate if a stationary forcing, such as the
-  pressure gradient over mountains, balances fast implicit terms: 12-hour runs
-  from ERA5 with steps of 15 to 60 minutes differed about 6 times more from a
-  run with short steps.
+  pressure gradient over mountains, balances fast implicit terms.
 
   With zero velocities (`T_D` the identity) and ε = 0 this reduces exactly
   to `crank_nicolson_rk2`. Unlike the extrapolation-based two-time-level
