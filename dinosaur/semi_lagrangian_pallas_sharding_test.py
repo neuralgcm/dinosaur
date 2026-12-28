@@ -25,9 +25,13 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
+from dinosaur import coordinate_systems
+from dinosaur import primitive_equations
+from dinosaur import scales
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_pallas
 from dinosaur import semi_lagrangian_pallas_test
+from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 import jax
 import jax.numpy as jnp
@@ -161,7 +165,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
         grid, levels, 1, cells=1.5
     )
     share = semi_lagrangian_pallas._interpolate_sharing_poles
-    with mock.patch.object(semi_lagrangian_pallas, '_SLAB_LEVELS', (16,)):
+    with mock.patch.object(semi_lagrangian_pallas, '_MAX_SLAB_LEVELS', 16):
       with mock.patch.object(
           semi_lagrangian_pallas, '_interpolate_sharing_poles', wraps=share
       ) as sharing:
@@ -172,20 +176,29 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
         )
     self.assertEqual(sharing.called, expected)
 
-  def test_window_shifts_ignore_padding(self):
+  def test_limits_ignore_padding(self):
     grid = spherical_harmonic.Grid.TL159(
         spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
     )
     mesh = _sharded(grid, 1, 1, 8).spmd_mesh
     padded = dataclasses.replace(grid, spmd_mesh=mesh)
     self.assertGreater(padded.nodal_shape[-1], grid.nodal_shape[-1])
-    centers = (np.arange(8) + 0.5) / 8
-    shifts = [
-        semi_lagrangian.window_shifts(g, centers, 1.0, 0.025, 0.01)
+    vertical = sigma_coordinates.SigmaCoordinates.equidistant(8)
+    specs = primitive_equations.PrimitiveEquationsSpecs.from_si()
+    limits = [
+        primitive_equations.semi_lagrangian_limits(
+            primitive_equations.SemiLagrangianPrimitiveEquations(
+                np.full(8, 288.0),
+                np.zeros(g.modal_shape),
+                coordinate_systems.CoordinateSystem(g, vertical),
+                specs,
+            ),
+            specs.nondimensionalize(1 * scales.units.hour),
+        )
         for g in (grid, padded)
     ]
-    self.assertGreater(shifts[0].lat, 1)
-    self.assertEqual(*shifts)
+    self.assertGreater(limits[0]['max_lat_shift'], 1)
+    self.assertEqual(*limits)
 
   @parameterized.parameters(
       dict(z=2, x=2, y=2, levels=1), dict(z=2, x=1, y=4, levels=4)

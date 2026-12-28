@@ -1814,9 +1814,9 @@ class WindowClampTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(grads['matmul'][3])[clamped], 0.0)
 
 
-class ClampedFractionsTest(absltest.TestCase):
+class DisplacementsTest(absltest.TestCase):
 
-  def test_counts_points_beyond_the_limits(self):
+  def test_compares_displacements_with_the_limits(self):
     grid = spherical_harmonic.Grid.T21()
     centers = (np.arange(8) + 0.5) / 8
     lon, sin_lat = np.broadcast_arrays(*grid.nodal_mesh, np.ones((8, 1, 1)))[:2]
@@ -1833,21 +1833,19 @@ class ClampedFractionsTest(absltest.TestCase):
     )
     for shift, expected in [(1, 1), (3, 0)]:
       with self.subTest(shift=shift):
-        fractions = semi_lagrangian.clamped_fractions(
-            departure,
-            grid,
-            centers,
-            semi_lagrangian.WindowShifts(lat=shift, vertical=shift),
+        result = semi_lagrangian.displacements_in_cells(
+            departure, grid, centers, shift, shift
         )
-        self.assertAlmostEqual(float(fractions['lat']), expected / 4, places=5)
         self.assertAlmostEqual(
-            float(fractions['vertical']), expected / 8, places=5
+            float(result['lat_clamped_fraction']), expected / 4, places=5
         )
-    self.assertEmpty(
-        semi_lagrangian.clamped_fractions(
-            departure, grid, centers, semi_lagrangian.WindowShifts(None, None)
+        self.assertAlmostEqual(
+            float(result['vertical_clamped_fraction']), expected / 8, places=5
         )
-    )
+        self.assertBetween(float(result['lat']), 2.4, 2.5)
+        np.testing.assert_allclose(
+            result['vertical'], [2.5] * 4 + [0] * 4, atol=1e-5
+        )
 
 
 if __name__ == '__main__':

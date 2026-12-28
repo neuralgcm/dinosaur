@@ -179,6 +179,40 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       actual = semi_lagrangian_pallas._divide_column(column, num_p)
       np.testing.assert_array_equal(actual, np.arange(512 * num_p) // num_p)
 
+  @parameterized.parameters(3, 4, 7, 8, 10, 21, 200)
+  def test_ring_row(self, window_rows):
+    layout = mock.Mock(ring_rows=window_rows)
+    steps = np.arange(4096, dtype=np.int32)
+    actual = semi_lagrangian_pallas._KernelLayout.ring_row(layout, steps)
+    np.testing.assert_array_equal(actual, steps % window_rows)
+
+  @parameterized.parameters(
+      # All fields take a single call each way if there is enough memory.
+      dict(levels=32, shift=6, mib=102, calls=[(1, 8), (1, 8)]),
+      dict(levels=64, shift=13, mib=102, calls=[(1, 8), (1, 3)]),
+      # Fewer longitudes in the ring can save calls.
+      dict(levels=64, shift=13, mib=51, calls=[(1, 3), (3, 3)]),
+  )
+  def test_layout(self, levels, shift, mib, calls):
+    module = semi_lagrangian_pallas
+    grid = _grid(384, 192)
+    source = module._Source(
+        values=jax.ShapeDtypeStruct((7, levels, 192, 384), jnp.float32),
+        nodes=np.arange(levels),
+        order='cubic',
+        limited_start=4,
+    )
+    with mock.patch.object(module, '_SCRATCH_BYTES', mib * 2**20):
+      args = grid, 'cubic', 2, shift
+      self.assertLen(module._slabs([source], levels, *args), 1)
+      layout = module._kernel_layout([source], levels, *args, num_rows=1)
+      actual = []
+      for adjoint in (False, True):
+        fitted = module._fit_ring(layout, adjoint)
+        num_calls = len(module._channel_chunks(fitted, adjoint))
+        actual.append((num_calls, fitted.ring_shift))
+    self.assertEqual(actual, calls)
+
   @parameterized.parameters(np.nan, np.inf)
   def test_longitude_that_is_not_finite(self, value):
     grid = _grid(64, 32)
@@ -266,7 +300,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
       dict(testcase_name='clamped', n_lon=64, cells=4),
       dict(testcase_name='limiter', limiter='quasi_monotone', trilinear=True),
       # The adjoint takes a call for each channel.
-      dict(testcase_name='little_memory', scratch_kib=3200, num_calls=2),
+      dict(testcase_name='little_memory', scratch_kib=3050, num_calls=2),
       # Fewer longitudes can take the fast path, too.
       dict(
           testcase_name='less_memory',
@@ -322,7 +356,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     module = semi_lagrangian_pallas
     with (
         mock.patch.object(module, '_SCRATCH_BYTES', scratch_kib * 1024),
-        mock.patch.object(module, '_SLAB_LEVELS', (16,)),
+        mock.patch.object(module, '_MAX_SLAB_LEVELS', 16),
         mock.patch.object(module, '_call_kernel', record),
     ):
       self._check_values_and_gradients(
@@ -559,7 +593,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ('few_levels', 32, 4, 2, 2, 'levels are too few'),
       ('small_grid', 16, 8, 7, 2, 'grid is too small'),
-      ('tall_window', 32, 60, 2, 30, 'scratch memory'),
+      ('tall_window', 32, 60, 14, 30, 'scratch memory'),
   )
   def test_unsupported_inputs_fall_back(
       self, num_lat, levels, lat_shift, level_shift, message

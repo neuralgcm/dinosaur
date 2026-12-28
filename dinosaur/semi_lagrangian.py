@@ -62,7 +62,6 @@ from typing import Literal, NamedTuple
 
 from dinosaur import coordinate_systems
 from dinosaur import lagrange_interpolation
-from dinosaur import scales
 from dinosaur import semi_lagrangian_matmul
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
@@ -75,23 +74,22 @@ import tree_math
 
 Array = typing.Array
 InterpolationMethod = Literal['gather', 'matmul', 'pallas']
-units = scales.units
 
 # Default limits, in grid cells, on the displacement of a departure point from
-# its arrival point in latitude and in the vertical (see `interpolate_3d`). On
-# ERA5 winds, 30 minutes are less than 1 latitude cell at TL127 and 2 at TL255,
-# but up to 12 levels at a few points with 32 levels. There is no limit in
-# longitude, where cells get small: next to the poles, displacements reach 40.
-DEFAULT_MAX_LAT_SHIFT = 3
+# its arrival point in latitude and in the vertical (see `interpolate_3d`). In
+# forecasts from ERA5, 30 minutes were at most 1.1 latitude cells of 104 km.
+# There is no limit in longitude, where cells get small: next to the poles,
+# displacements reach 40. Primitive equations choose the vertical limit by the
+# number of levels (see `default_max_vertical_shift`), which gives 6 of 32.
+DEFAULT_MAX_LAT_SHIFT = 2
 DEFAULT_MAX_VERTICAL_SHIFT = 6
 _INTERPOLATION_METHODS = ('gather', 'matmul', 'pallas')
 
-# Default speeds that primitive equations convert to such limits, given the time
-# step and the grid (see `window_shifts`). In 24 hour forecasts from ERA5 at 1.4
-# degrees, vertical velocities reached 9 Pa/s, or 24 Pa/s in the first hours if
-# surface pressure was not adjusted to the model's orography.
-DEFAULT_MAX_MERIDIONAL_WIND = 150 * units.meter / units.second
-DEFAULT_MAX_PRESSURE_VELOCITY = 10 * units.pascal / units.second
+# Displacement in σ of the default vertical limit: 10 Pa/s for 30 minutes. This
+# is about twice what was found in forecasts from ERA5 whose surface pressure was
+# adjusted to the model's orography. Without that, vertical velocities reached 24
+# Pa/s in the first hours. Winds in latitude reached 66 m/s.
+_MAX_SIGMA_DISPLACEMENT = 0.18
 
 
 #  =============================================================================
@@ -235,77 +233,85 @@ def validate_window_shift(name: str, max_shift: int | None) -> None:
     )
 
 
-@jax.tree_util.register_static
-@dataclasses.dataclass(frozen=True)
-class WindowShifts:
-  """Limits on the displacement of departure points, in cells; None for none."""
+def default_max_vertical_shift(
+    centers: np.ndarray, displacement: float = _MAX_SIGMA_DISPLACEMENT
+) -> int:
+  """Number of levels that a displacement in σ crosses at most.
 
-  lat: int | None = DEFAULT_MAX_LAT_SHIFT
-  vertical: int | None = DEFAULT_MAX_VERTICAL_SHIFT
-
-
-def window_shifts(
-    grid: spherical_harmonic.Grid,
-    centers: np.ndarray,
-    dt: float,
-    max_meridional_wind: float,
-    max_sigma_velocity: float,
-) -> WindowShifts:
-  """Smallest limits in cells that allow for the given speeds.
-
-  Vertical velocities vanish at the top and bottom of the atmosphere, so
-  `max_sigma_velocity` applies between σ = 0.3 and 0.9 and decreases linearly
-  outside. All arguments must be known when tracing, and nondimensional.
+  Vertical velocities vanish at the top and bottom of the atmosphere, so the
+  displacement applies between σ = 0.3 and 0.9 and decreases linearly outside.
 
   Args:
-    grid: horizontal grid.
     centers: increasing σ coordinates of the layer centers.
-    dt: time step, of either sign.
-    max_meridional_wind: speed in latitude, in units of `grid.radius` per time.
-    max_sigma_velocity: largest dσ/dt.
+    displacement: largest displacement in σ.
 
   Returns:
-    The limits, at least one cell each.
+    The limit in levels, at least one.
   """
-  dt = abs(dt)
-  # Sharded grids can have padding after the last latitude.
-  spacing = np.diff(np.asarray(grid.latitudes)[: grid.latitude_nodes]).min()
-  lat = math.ceil(max_meridional_wind * dt / grid.radius / spacing - 1e-6)
   centers = np.asarray(centers, dtype=np.float64)
   profile = np.minimum(1, np.minimum(centers / 0.3, (1 - centers) / 0.1))
-  reach = max_sigma_velocity * dt * np.maximum(profile, 0)
+  reach = displacement * np.maximum(profile, 0)
   levels = np.arange(centers.size)
-  vertical = 1
+  result = 1
   for sigma in (centers - reach, centers + reach):
     cell = np.searchsorted(centers, sigma, side='right') - 1
     cell = np.clip(cell, 0, centers.size - 2)
-    vertical = max(vertical, int(np.abs(cell - levels).max()))
-  return WindowShifts(lat=max(1, lat), vertical=vertical)
+    result = max(result, int(np.abs(cell - levels).max()))
+  return result
 
 
-def clamped_fractions(
+def displacements_in_cells(
     departure: DeparturePoints,
     grid: spherical_harmonic.Grid,
     centers: Array,
-    shifts: WindowShifts,
+    max_lat_shift: int | None,
+    max_vertical_shift: int | None,
     order: str = 'cubic',
 ) -> dict[str, jnp.ndarray]:
-  """Fractions of 3-D departure points beyond the limits, by direction."""
-  result = {}
-  if shifts.lat is not None:
+  """Largest displacements of unlimited 3-D departure points, and the limits.
+
+  Args:
+    departure: departure points found without limits.
+    grid: horizontal grid.
+    centers: increasing σ coordinates of the layer centers.
+    max_lat_shift: limit in latitude cells, or None.
+    max_vertical_shift: limit in levels, or None.
+    order: horizontal interpolation order.
+
+  Returns:
+    See `primitive_equations.semi_lagrangian_displacements`.
+  """
+  latitudes = np.asarray(grid.latitudes)[: grid.latitude_nodes]
+  lat = jnp.arcsin(jnp.clip(departure.sin_lat, -1, 1))
+  sigma = departure.sigma
+
+  def cells(x, nodes, index):
+    position = jnp.interp(x, jnp.asarray(nodes, x.dtype), np.arange(nodes.size))
+    return jnp.abs(position - index)
+
+  rows = cells(lat, latitudes, np.arange(lat.shape[-1]))
+  # Padding after the last latitude does not count.
+  rows = rows[..., : latitudes.size]
+  num_levels = sigma.shape[0]
+  levels = cells(
+      sigma, np.asarray(centers), np.arange(num_levels)[:, np.newaxis, np.newaxis]
+  )
+  result = {'lat': rows.max(), 'vertical': levels.max(axis=(1, 2))}
+  if max_lat_shift is not None:
     lo, hi = lagrange_interpolation.lat_clamp_bounds(
-        grid, shifts.lat, order, departure.sin_lat.dtype
+        grid, max_lat_shift, order, lat.dtype
     )
-    lat = jnp.arcsin(jnp.clip(departure.sin_lat, -1, 1))
-    result['lat'] = jnp.mean((lat < lo) | (lat > hi))
-  if shifts.vertical is not None:
-    sigma = departure.sigma
+    clamped = ((lat < lo) | (lat > hi))[..., : latitudes.size]
+    result['lat_limit'] = jnp.asarray(max_lat_shift)
+    result['lat_clamped_fraction'] = jnp.mean(clamped)
+  if max_vertical_shift is not None:
     lo, hi = lagrange_interpolation.level_clamp_bounds(
-        centers, sigma.shape[0], shifts.vertical, sigma.dtype
+        centers, num_levels, max_vertical_shift, sigma.dtype
     )
     lo, hi = (x[:, jnp.newaxis, jnp.newaxis] for x in (lo, hi))
     # Departure points lie on or between the first and last layer centers.
-    result['vertical'] = jnp.mean((sigma < lo) | (sigma > hi))
+    result['vertical_limit'] = jnp.asarray(max_vertical_shift)
+    result['vertical_clamped_fraction'] = jnp.mean((sigma < lo) | (sigma > hi))
   return result
 
 

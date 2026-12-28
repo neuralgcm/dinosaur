@@ -104,14 +104,14 @@ _REGISTER = (_SUBLANES, _LANES)
 # TPU, instead of falling back to 'matmul'. This is very slow: for tests only.
 _INTERPRET = False
 
-# On-chip memory (VMEM) of one kernel call, by kind of TPU. Other kinds get the
-# compiler's default limit. Channels that do not fit are interpolated in turn,
-# each call computing the stencils again, so more memory is faster.
+# On-chip memory (VMEM) of one kernel call, as a part of what a core of the TPU
+# has. Channels that do not fit are interpolated in turn, each call computing the
+# stencils again, so more memory is faster, but on v5e not beyond 80%.
+_VMEM_FRACTION = 0.8
+
+# The compiler's default limit, for TPUs that JAX does not know or that have no
+# more than this.
 _DEFAULT_SCRATCH_BYTES = 2**24
-_SCRATCH_BYTES_BY_DEVICE = {
-    'TPU v5 lite': 100 * 2**20,  # Of 128 MiB.
-    'TPU v6 lite': 100 * 2**20,
-}
 
 # Overrides the above if not None: for tests.
 _SCRATCH_BYTES = None
@@ -119,9 +119,9 @@ _SCRATCH_BYTES = None
 # Part of the scratch memory that kernels are planned to use.
 _SCRATCH_FRACTION = 0.9
 
-# Number of levels to interpolate in one kernel call, including halos: the first
-# of these for which the scratch memory suffices.
-_SLAB_LEVELS = (56, 40, 32, 24, 16)
+# Largest number of levels to interpolate in one kernel call, including halos,
+# if not None: for tests.
+_MAX_SLAB_LEVELS = None
 
 # Largest number of registers of queries for which stencils are computed at a
 # time, unless a level needs more.
@@ -210,10 +210,11 @@ def _scratch_bytes() -> int:
   """On-chip memory that one kernel call may use."""
   if _SCRATCH_BYTES is not None:
     return _SCRATCH_BYTES
-  if jax.default_backend() != 'tpu':
+  try:
+    capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+  except (AttributeError, ValueError):  # An older JAX, or another device.
     return _DEFAULT_SCRATCH_BYTES
-  kind = jax.devices()[0].device_kind
-  return _SCRATCH_BYTES_BY_DEVICE.get(kind, _DEFAULT_SCRATCH_BYTES)
+  return max(int(_VMEM_FRACTION * capacity), _DEFAULT_SCRATCH_BYTES)
 
 
 def _stencil_size(order: str) -> int:
@@ -613,8 +614,13 @@ class _KernelLayout:
 
   @property
   def ring_rows(self) -> int:
-    """Source rows held in the ring: a power of two."""
-    return 2 ** math.ceil(math.log2(self.window_rows))
+    """Source rows held in the ring."""
+    return self.window_rows
+
+  def ring_row(self, step: jax.Array) -> jax.Array:
+    """`step % ring_rows` for steps in [0, 4096), without a slow division."""
+    n = self.ring_rows
+    return step - n * ((step * (2**20 // n + 1)) >> 20)
 
   @property
   def lat_table_columns(self) -> int:
@@ -642,7 +648,7 @@ class _Position(NamedTuple):
   """What the queries of a register reach.
 
   Attributes:
-    row: first row, in the ring.
+    row: first row, in the ring. Negative ones count from its end.
     num_lat: number of rows.
     level: first level, relative to the sublane's register `m = 0`.
     num_level: number of levels.
@@ -742,7 +748,7 @@ def _make_kernels(layout: _KernelLayout):
     return index + (column - first_column)
 
   def ingest(fields, ring, step):
-    row = step & (layout.ring_rows - 1)
+    row = layout.ring_row(step)
     for g, source in enumerate(sources):
       ms = num_m + source.extra_level
       for c in range(source.channels):
@@ -1130,7 +1136,8 @@ def _make_kernels(layout: _KernelLayout):
 
   def source_register(g, position, ir, channel, slot):
     """Ring register of the first column of a row, channel and level."""
-    row = (position.row + ir) & (layout.ring_rows - 1)
+    row = position.row + ir
+    row = jnp.where(row < 0, row + layout.ring_rows, row)
     column = 0 if position.wide else position.column
     return ring_register(row, offsets[g] + channel, slot, column)
 
@@ -1294,8 +1301,9 @@ def _make_kernels(layout: _KernelLayout):
     spread_stencil(
         lat_refs, stencils, index + 1, lat0, num_lat, size, any_limited
     )
-    # Ring row of stencil row 0 of the arrival row.
-    row = step - (layout.window_rows - 1) + layout.lat_shift + _below(order)
+    # Ring row of stencil row 0 of the arrival row, or `ring_rows` less.
+    row = layout.ring_row(step) - (layout.window_rows - 1)
+    row += layout.lat_shift + _below(order)
 
     for g, source in enumerate(sources):
       level_size = _stencil_size(source.order)
@@ -1413,7 +1421,7 @@ def _make_kernels(layout: _KernelLayout):
       )
 
   def start_row(ring_ct, step):
-    row = step & (layout.ring_rows - 1)
+    row = layout.ring_row(step)
     zero = jnp.zeros(_REGISTER, jnp.float32)
     for n in range(layout.ring_registers(total) // layout.ring_rows):
       register = ring_register(row, 0, 0, first_column) + n
@@ -1421,7 +1429,7 @@ def _make_kernels(layout: _KernelLayout):
 
   def finish_row(ring_ct, field_cts, step):
     """The transpose of `ingest`, for the row that leaves the window."""
-    row = (step - (layout.window_rows - 1)) & (layout.ring_rows - 1)
+    row = layout.ring_row(step - (layout.window_rows - 1))
     lane = lax.broadcasted_iota(jnp.int32, _REGISTER, 1)
     for g, source in enumerate(sources):
       ms = num_m + source.extra_level
@@ -1517,10 +1525,17 @@ def _ring_channels(layout: _KernelLayout, adjoint: bool) -> int:
 
 
 def _fit_ring(layout: _KernelLayout, adjoint: bool) -> _KernelLayout:
-  """`layout` with the fastest ring that fits at least one channel."""
+  """`layout` with the ring that needs the fewest kernel calls.
+
+  Rings with fewer columns are slower, by about as much as a call. The one with
+  the fewest is much slower, so it is only for when no other fits.
+  """
   layouts = [dataclasses.replace(layout, ring_shift=n) for n in _RING_SHIFTS]
-  fitting = [x for x in layouts if _ring_channels(x, adjoint)]
-  return (fitting or layouts[-1:])[0]
+  fitting = [x for x in layouts[:-1] if _ring_channels(x, adjoint)]
+  # Of rings that need as many calls, this is the first.
+  return min(
+      fitting or layouts[-1:], key=lambda x: len(_channel_chunks(x, adjoint))
+  )
 
 
 def _channel_chunks(
@@ -2174,30 +2189,58 @@ def _kernel_layout(
   )
 
 
-def _slab_levels(
+def _slabs(
     sources: Sequence[_Source],
     num_levels: int,
     grid: spherical_harmonic.Grid,
     order: str,
     lat_shift: int,
     level_shift: int,
-) -> int | None:
-  """Number of levels to interpolate at a time, or None if no number fits."""
-  for levels in _SLAB_LEVELS:
-    levels = min(levels, num_levels)
-    if levels < num_levels and levels <= 2 * _level_halo(level_shift):
-      break
-    # The layout takes a source with more levels than a slab, which it has if it
-    # is on the boundaries of the levels, to need the additional register.
-    layout = _kernel_layout(
-        sources, levels, grid, order, lat_shift, level_shift, num_rows=1
-    )
-    if all(
-        _ring_channels(_fit_ring(layout, adjoint), adjoint)
-        for adjoint in (False, True)
-    ):
-      return levels
-  return None
+) -> list[_Slab] | None:
+  """Splits the levels to minimize the work, or returns None if none fits.
+
+  A kernel call takes a time that is about proportional to its levels, however
+  many channels it has. So the work is estimated by the levels of all calls,
+  including the halos, of the forward and the adjoint kernel.
+  """
+  halo = _level_halo(level_shift)
+  best = None
+  for num_slabs in range(1, num_levels // _SUBLANES + 1):
+    edges = np.linspace(0, num_levels, num_slabs + 1).round().astype(int)
+    slabs = [
+        _Slab(start, stop, max(start - halo, 0), min(stop + halo, num_levels))
+        for start, stop in zip(edges[:-1].tolist(), edges[1:].tolist())
+    ]
+    sizes = [s.last - s.first for s in slabs]
+    if _MAX_SLAB_LEVELS is not None and max(sizes) > _MAX_SLAB_LEVELS:
+      continue
+    if best is not None and 2 * sum(sizes) >= best[0]:
+      break  # More than the best, even with one call per slab and kernel.
+    work = 0
+    for levels in sizes:
+      # The layout takes a source with more levels than a slab, which it has if
+      # it is on the boundaries of the levels, to need the additional register.
+      layout = _kernel_layout(
+          sources, levels, grid, order, lat_shift, level_shift, num_rows=1
+      )
+      for adjoint in (False, True):
+        fitted = _fit_ring(layout, adjoint)
+        if _ring_channels(fitted, adjoint):
+          work += levels * len(_channel_chunks(fitted, adjoint))
+        else:
+          work = np.inf
+    if work < (best[0] if best else np.inf):
+      best = work, slabs
+  return best and best[1]
+
+
+class _Slab(NamedTuple):
+  """Levels `start:stop`, interpolated together with their halos."""
+
+  start: int
+  stop: int
+  first: int
+  last: int
 
 
 def _level_halo(level_shift: int) -> int:
@@ -2235,17 +2278,9 @@ def _interpolate_slabs(
     inputs = (source.values, lon, sin_lat)
     return [jax.vmap(function, in_axes=(1, 0, 0), out_axes=1)(*inputs)]
   num_levels = lon.shape[0]
-  halo = _level_halo(level_shift)
-  slab_levels = _slab_levels(
-      sources, num_levels, grid, order, lat_shift, level_shift
-  )
-  num_slabs = 1
-  if slab_levels < num_levels:
-    num_slabs = -(-num_levels // (slab_levels - 2 * halo))
-  edges = np.linspace(0, num_levels, num_slabs + 1).round().astype(int).tolist()
+  slabs = _slabs(sources, num_levels, grid, order, lat_shift, level_shift)
   results = []
-  for start, stop in zip(edges[:-1], edges[1:]):
-    first, last = max(start - halo, 0), min(stop + halo, num_levels)
+  for start, stop, first, last in slabs:
     slab_sources = []
     for source in sources:
       extra = source.values.shape[1] - num_levels
@@ -2647,10 +2682,10 @@ def _interpolate_shard(
       and level_shift is not None
       and num_rows >= _SHARED_POLAR_ROWS > 0
       # Slabs would have other registers than the ones that shards take.
-      and _slab_levels(
-          sources, num_levels, grid, order, lat_shift, level_shift
+      and len(
+          _slabs(sources, num_levels, grid, order, lat_shift, level_shift)
       )
-      == num_levels
+      == 1
   ):
     return _interpolate_sharing_poles(
         extended, queries, make_sources, grid, block, lat_halo, **kwargs
@@ -2784,8 +2819,8 @@ def _is_supported(
     )
     if z_shards > 1:
       levels += 2 * _level_halo(level_shift)
-    slab = _slab_levels(sources, levels, grid, order, lat_shift, level_shift)
-    return slab is not None
+    slabs = _slabs(sources, levels, grid, order, lat_shift, level_shift)
+    return slabs is not None
 
   if not (_INTERPRET or lagrange_interpolation.targets_tpu(grid)):
     reason = 'the platform is not a TPU'
