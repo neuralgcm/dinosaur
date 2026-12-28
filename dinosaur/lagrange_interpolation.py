@@ -1151,7 +1151,7 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
     reference: [levels] shift of the limiter bounds, or None.
 
   Returns:
-    [*queries, C] interpolated (and limited) values, and the trilinear values
+    [queries, C] interpolated (and limited) values, and the trilinear values
     of the channels from `spec.trilinear_start` on (None if there are none).
   """
   limited = slice(spec.limited_start, None)
@@ -1205,16 +1205,22 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
     if has_lim and reference is not None:
       shift = shift_at_query(weights, box, reference)
     out, below, above = limit(sums, shift)
-    d_coordinates = [d[..., jnp.newaxis] for d in d_coordinates]
+    d_coordinates = [d.ravel()[:, jnp.newaxis] for d in d_coordinates]
 
-    def tangent(name, d_values, box, *weights):
-      from_values = _box_sum(spec.stride, d_values, box, *weights)
+    def tangent(name, values, d_values, box, *weights):
+      # The sum is linear, but JAX before 0.10 only transposes scans that come
+      # out of `jax.jvp`. The unused primal output compiles away.
+      _, from_values = jax.jvp(
+          lambda values: _box_sum(spec.stride, values, box, *weights),
+          (values,),
+          (d_values,),
+      )
       return from_values + sum(
           d * s for d, s in zip(d_coordinates, sums['d_' + name])
       )
 
     d_out = tangent(
-        'raw', d_values, box, weights.level, weights.lon, weights.lat
+        'raw', values, d_values, box, weights.level, weights.lon, weights.lat
     )
     if has_lim:
       # Where a bound is active, the result follows the value it is taken from.
@@ -1235,6 +1241,7 @@ def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
       cell = slice(spec.cell_start, spec.cell_start + 2)
       d_tri = tangent(
           'tri',
+          values[:, spec.trilinear_start :],
           d_values[:, spec.trilinear_start :],
           box._replace(lon=box.lon[cell], lat=box.lat[cell]),
           weights.level_linear,
@@ -1355,7 +1362,12 @@ def interpolate_3d_gather(
         horizontal.lat_weights,
         *linear,
     )
-    return box, weights
+    # With separate query dimensions, XLA:GPU in JAX 0.12 gives the loop over
+    # the stencil the layout of its users and transposes everything it reads,
+    # which makes the interpolation several times slower.
+    return jax.tree.map(
+        lambda x: jnp.broadcast_to(x, lon.shape).ravel(), (box, weights)
+    )
 
   extended = extend_with_pole_halo(fields_4d, grid)
   spec = _GatherSpec(
@@ -1377,11 +1389,12 @@ def interpolate_3d_gather(
       (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds),
       reference,
   )
-  result = jnp.moveaxis(result, -1, 0)
+  unflatten = lambda x: jnp.moveaxis(x.reshape(*lon.shape, -1), -1, 0)
+  result = unflatten(result)
   if not need_tri:
     return result, None
   if has_tri:
-    return result, jnp.moveaxis(tri, -1, 0)
+    return result, unflatten(tri)
   return result, result[tri_start:]
 
 
