@@ -253,7 +253,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     state += primitive_equations_states.baroclinic_perturbation_jw(
         coords, physics_specs
     )
-    # Without noise, corners tie in the limiter, and methods may choose different
+    # Without noise, corners tie in the limiter, and methods may pick different
     # ones for the gradient.
     noise = np.random.default_rng(0).standard_normal(coords.nodal_shape)
     noise = coords.horizontal.to_modal(jnp.asarray(noise, jnp.float32))
