@@ -641,8 +641,8 @@ def interpolate_3d(
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
       'pallas' is a faster TPU kernel for grid-aligned float32 queries with
-      both windows. If chosen explicitly, it raises an error for other inputs. All methods evaluate the same (clamped) queries
-      and agree to rounding.
+      both windows. If chosen explicitly, it raises an error for other inputs.
+      All methods evaluate the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -986,7 +986,9 @@ def _interpolate_3d_wind_and_sigma_dot(
   ):
     name = 'interpolate_3d_wind_and_sigma_dot'
     if methods[0] == 'gather':
-      return getattr(semi_lagrangian_gather, name)(*args, **limits)
+      return semi_lagrangian_gather.interpolate_3d_wind_and_sigma_dot(
+          *args, **limits
+      )
     if None not in limits.values():
       if semi_lagrangian_matmul.mesh_z_shards(grid.spmd_mesh) == 1:
         return _call_windowed(methods, name, *args, **limits)
