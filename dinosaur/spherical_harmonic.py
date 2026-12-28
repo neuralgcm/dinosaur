@@ -689,7 +689,8 @@ class FastSphericalHarmonics(SphericalHarmonics):
   communication, where otherwise partial sums travel around the 'x' and 'y'
   shards. Fields should have several levels per device. This is efficient if at
   most one of the 'x' and 'y' axes is sharded; if both are, XLA replicates the
-  fields to change their sharding.
+  fields to change their sharding. By default, it is used if only 'y' is
+  sharded, over at least 4 devices: with 2, partial sums are faster.
   """
 
   spmd_mesh: jax.sharding.Mesh | None = None
@@ -701,7 +702,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
   nodal_shape_multiple: int | None = dataclasses.field(
       default=None, kw_only=True
   )
-  transpose_levels: bool = dataclasses.field(default=False, kw_only=True)
+  transpose_levels: bool | None = dataclasses.field(default=None, kw_only=True)
 
   def __post_init__(self):
     super().__post_init__()
@@ -719,6 +720,14 @@ class FastSphericalHarmonics(SphericalHarmonics):
 
     if self.reverse_einsum_arg_order is None:
       object.__setattr__(self, 'reverse_einsum_arg_order', model_parallelism)
+
+    if self.transpose_levels is None:
+      shards = dict(self.spmd_mesh.shape) if self.spmd_mesh is not None else {}
+      transpose = (
+          shards.get('y', 1) >= 4
+          and shards.get('x', 1) == shards.get('z', 1) == 1
+      )
+      object.__setattr__(self, 'transpose_levels', transpose)
 
     if self.fourier_method is not None and self.fourier_method not in (
         'matmul', 'fft'):

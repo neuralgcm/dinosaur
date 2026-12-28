@@ -842,6 +842,25 @@ class GridTest(parameterized.TestCase):
         atol=2e-5,
     )
 
+  @parameterized.parameters(
+      dict(shape=(1, 1, 4), expected=True),
+      dict(shape=(1, 1, 2), expected=False),
+      dict(shape=(2, 1, 4), expected=False),
+      dict(shape=(4, 1, 1), expected=False),
+  )
+  def testTransposeLevelsDefault(self, shape, expected):
+    size = math.prod(shape)
+    if len(jax.devices()) < size:
+      self.skipTest(f'needs {size} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:size]).reshape(shape), ['z', 'x', 'y']
+    )
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+        spmd_mesh=mesh,
+    )
+    self.assertEqual(grid.spherical_harmonics.transpose_levels, expected)
+
   def testTransposeLevelsPrecision(self):
     if len(jax.devices()) < 4:
       self.skipTest('needs 4 devices')
