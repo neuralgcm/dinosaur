@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Matmul implementation of semi-Lagrangian interpolation (TPU and SPMD).
+"""Matmul implementation of semi-Lagrangian interpolation (for TPUs).
 
 Interpolates nodal fields at departure points without indexed gathers or
 scatters: stencil values are selected with one-hot matrix products inside a

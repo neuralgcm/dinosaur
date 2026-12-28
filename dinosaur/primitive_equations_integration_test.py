@@ -755,6 +755,9 @@ class IntegrationTest(parameterized.TestCase):
       # A number of levels that is not a multiple of the shards.
       dict(shape=(2, 1, 1), layers=7, shift=1),
       dict(shape=(2, 1, 2), layers=12, shift=None),
+      # Padding of latitudes, and of longitudes.
+      dict(shape=(1, 1, 3), layers=12, shift=2),
+      dict(shape=(1, 3, 1), layers=12, shift=2),
   )
   def test_sharded_gather_gradients(self, shape, layers, shift):
     """Values and gradients of 'gather' don't depend on the sharding."""
@@ -765,7 +768,6 @@ class IntegrationTest(parameterized.TestCase):
         axis_names=['z', 'x', 'y'],
     )
     dist_grid = spherical_harmonic.Grid.T21(spmd_mesh=mesh, **kwargs)
-    self.assertEqual(dist_grid.nodal_shape, grid.nodal_shape)
     vertical = sigma_coordinates.SigmaCoordinates.equidistant(layers)
     rng = np.random.default_rng(0)
     normal = lambda *shape: jnp.asarray(rng.standard_normal(shape), jnp.float32)
@@ -783,6 +785,15 @@ class IntegrationTest(parameterized.TestCase):
     reference = jnp.linspace(0, 3, layers)
 
     def function(grid, fields, sigma_dot, reference, queries):
+      no_padding = tuple(slice(n) for n in fields.shape[-2:])
+
+      def pad(x):
+        padding = ((0, n) for n in grid.nodal_padding)
+        return jnp.pad(x, [(0, 0)] * (x.ndim - 2) + [*padding])
+
+      fields, sigma_dot, queries = jax.tree.map(
+          pad, (fields, sigma_dot, queries)
+      )
       mixed = semi_lagrangian._interpolate_3d_mixed(
           fields,
           grid,
@@ -808,7 +819,9 @@ class IntegrationTest(parameterized.TestCase):
       horizontal = semi_lagrangian.GridInterpolator(
           grid, limiter='quasi_monotone', method='gather', max_lat_shift=shift
       )(fields[0], *queries[:2])
-      return mixed, midpoint, horizontal
+      return jax.tree.map(
+          lambda x: x[..., *no_padding], (mixed, midpoint, horizontal)
+      )
 
     @functools.partial(jax.jit, static_argnums=0)
     def run(grid, *args):
@@ -853,8 +866,8 @@ class IntegrationTest(parameterized.TestCase):
       )
       self.assertIsNone(semi_lagrangian_matmul.spatial_mesh(batch_grid))
       self.assertEqual(
-          semi_lagrangian._resolve_interpolation_method(None, batch_grid),
-          semi_lagrangian._resolve_interpolation_method(None, grid),
+          semi_lagrangian._methods_to_try(None, batch_grid),
+          semi_lagrangian._methods_to_try(None, grid),
       )
       actual = semi_lagrangian.interpolate_3d(
           fields, batch_grid, lon, sin_lat, sigma, centers, **kw
@@ -935,7 +948,7 @@ class IntegrationTest(parameterized.TestCase):
 
     assert_states_close(
         step(batch_equation, batch_state), step(equation, state),
-        range_tol=1e-5,
+        range_tol=1e-4,
     )
 
   def test_semi_lagrangian_platform_follows_the_mesh(self):

@@ -160,12 +160,11 @@ def interpolate_2d(
     del constants, level_bounds  # not used
     (fields,) = fields
 
+    buffer = lagrange_interpolation._source_buffer(fields, grid)  # pylint: disable=protected-access
+
     def one_level(values, lon, sin_lat):
-      source = values
-      if isinstance(fields, lagrange_interpolation.SourceBuffer):
-        source = fields._replace(values=values)
       return lagrange_interpolation.interpolate_2d_gather(
-          source,
+          buffer._replace(values=values),
           grid,
           lon,
           sin_lat,
@@ -174,10 +173,9 @@ def interpolate_2d(
           lat_bounds=lat_bounds,
       )
 
-    values = fields
-    if isinstance(fields, lagrange_interpolation.SourceBuffer):
-      values = fields.values
-    return jax.vmap(one_level, in_axes=(1, 0, 0), out_axes=1)(values, *queries)
+    return jax.vmap(one_level, in_axes=(1, 0, 0), out_axes=1)(
+        buffer.values, *queries
+    )
 
   return _run(
       function,

@@ -348,6 +348,24 @@ class SphericalHarmonics:
     """Maps `x` from a nodal to modal representation."""
     raise NotImplementedError
 
+  def transform_with_longitudinal_derivative(
+      self, x: jax.Array, y: jax.Array
+  ) -> jax.Array:
+    """Maps `x + ∂y/∂λ` from a nodal to modal representation.
+
+    Subclasses can add the derivative before the Legendre transform, which
+    they then need to do only once.
+
+    Args:
+      x: nodal field.
+      y: nodal field of the same shape.
+
+    Returns:
+      The same, up to rounding, as
+      `transform(x) + longitudinal_derivative(transform(y))`.
+    """
+    return self.transform(x) + self.longitudinal_derivative(self.transform(y))
+
   def longitudinal_derivative(self, x: Array) -> Array:
     """Computes `∂x/∂λ` in the modal basis, where λ denotes longitude."""
     raise NotImplementedError
@@ -474,15 +492,21 @@ class RealSphericalHarmonics(SphericalHarmonics):
     return fpx
 
   def transform(self, x):
-    w = self.basis.w
-    f = self.basis.f
-    p = self.basis.p_fwd
-    wx = w * x
-    fwx = jax.named_call(einsum, name='fwd_fourier')('im,...ij->...mj', f, wx)
-    pfwx = jax.named_call(einsum, name='fwd_legendre')(
-        'mjl,...mj->...ml', p, fwx
+    return self._forward_legendre(self._forward_fourier(x))
+
+  def transform_with_longitudinal_derivative(self, x, y):
+    dy = self.longitudinal_derivative(self._forward_fourier(y))
+    return self._forward_legendre(self._forward_fourier(x) + dy)
+
+  def _forward_fourier(self, x):
+    return jax.named_call(einsum, name='fwd_fourier')(
+        'im,...ij->...mj', self.basis.f, self.basis.w * x
     )
-    return pfwx
+
+  def _forward_legendre(self, x):
+    return jax.named_call(einsum, name='fwd_legendre')(
+        'mjl,...mj->...ml', self.basis.p_fwd, x
+    )
 
   def longitudinal_derivative(self, x: Array) -> Array:
     return fourier.real_basis_derivative(x, axis=-2)  # pyrefly: ignore[bad-argument-type]
@@ -658,6 +682,14 @@ class FastSphericalHarmonics(SphericalHarmonics):
   needs that in longitude, and the semi-Lagrangian interpolation needs it in
   latitude to exchange halos between neighbouring shards instead of gathering
   the whole axis (see `semi_lagrangian`).
+
+  With `transpose_levels=True`, a sharded field is redistributed for each
+  transform so that every device holds some of the levels at all longitudes and
+  latitudes, like the transpositions of ECMWF's IFS. The transform then needs no
+  communication, where otherwise partial sums travel around the 'x' and 'y'
+  shards. Fields should have several levels per device. This is efficient if at
+  most one of the 'x' and 'y' axes is sharded; if both are, XLA replicates the
+  fields to change their sharding.
   """
 
   spmd_mesh: jax.sharding.Mesh | None = None
@@ -669,6 +701,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
   nodal_shape_multiple: int | None = dataclasses.field(
       default=None, kw_only=True
   )
+  transpose_levels: bool = dataclasses.field(default=False, kw_only=True)
 
   def __post_init__(self):
     super().__post_init__()
@@ -724,9 +757,10 @@ class FastSphericalHarmonics(SphericalHarmonics):
       )
 
     model_parallelism = has_spatial_sharding(self.spmd_mesh)
-    if method == 'fft' and model_parallelism:
+    if method == 'fft' and model_parallelism and not self.transpose_levels:
       raise NotImplementedError(
-          'fourier_method="fft" does not support model parallelism'
+          'fourier_method="fft" does not support model parallelism without '
+          'transpose_levels=True'
       )
     if method == 'fft':
       if self.stacked_fourier_transforms:
@@ -926,9 +960,40 @@ class FastSphericalHarmonics(SphericalHarmonics):
           coefficients, n=self.longitude_nodes, axis=-2
       ).astype(x.dtype)
 
-  def inverse_transform(self, x):
-    p = self.basis.p
+  def _transpose_levels(
+      self, transform: Callable[..., jax.Array], *xs: jax.Array
+  ) -> jax.Array:
+    """Applies an unsharded transform with the levels split over all devices."""
     mesh = self.spmd_mesh
+
+    def constrain(x, *spec):
+      sharding = jax.sharding.NamedSharding(mesh, P(*spec))
+      return jax.lax.with_sharding_constraint(x, sharding)
+
+    x = xs[0]
+    if x.ndim == 2 or x.shape[0] == 1:  # Every device transforms the field.
+      surface = (None,) * (x.ndim - 2) + ('x', 'y')
+      xs = [constrain(constrain(x, *surface)) for x in xs]
+      y = transform(*xs, None)
+      return constrain(constrain(y), *surface)
+
+    levels = x.shape[0]
+    axes = ('z', 'x', 'y') if 'z' in mesh.axis_names else ('x', 'y')
+    padding = _round_to_multiple(levels, mesh.size) - levels
+    spec = ('z' if 'z' in axes else None, 'x', 'y')
+    xs = [jnp.pad(x, [(0, padding), (0, 0), (0, 0)]) for x in xs]
+    xs = [constrain(constrain(x, *spec), axes, None, None) for x in xs]
+    y = transform(*xs, None)
+    y = constrain(constrain(y, axes, None, None), *spec)
+    return jax.lax.slice_in_dim(y, 0, levels, axis=0) if padding else y
+
+  def inverse_transform(self, x):
+    if self.transpose_levels and self.spmd_mesh is not None:
+      return self._transpose_levels(self._inverse_transform, x)
+    return self._inverse_transform(x, self.spmd_mesh)
+
+  def _inverse_transform(self, x, mesh):
+    p = self.basis.p
     einsum_args = (self.reverse_einsum_arg_order, self.transform_precision)
 
     # TODO(shoyer): consider supporting a "stacked" modal representation with
@@ -954,28 +1019,48 @@ class FastSphericalHarmonics(SphericalHarmonics):
     return x
 
   def transform(self, x):
-    mesh = self.spmd_mesh
+    if self.transpose_levels and self.spmd_mesh is not None:
+      return self._transpose_levels(self._transform, x)
+    return self._transform(x, self.spmd_mesh)
+
+  def _transform(self, x, mesh):
+    return self._forward_legendre(self._forward_fourier(x, mesh), mesh)
+
+  def transform_with_longitudinal_derivative(self, x, y):
+    if self.transpose_levels and self.spmd_mesh is not None:
+      return self._transpose_levels(self._transform_with_derivative, x, y)
+    return self._transform_with_derivative(x, y, self.spmd_mesh)
+
+  def _transform_with_derivative(self, x, y, mesh):
+    dy = _stack_m(self._forward_fourier(y, mesh), mesh)
+    dy = _unstack_m(
+        _fourier_derivative_for_real_basis_with_zero_imag(dy, mesh), mesh
+    )
+    return self._forward_legendre(self._forward_fourier(x, mesh) + dy, mesh)
+
+  def _forward_fourier(self, x, mesh):
+    """Returns Fourier coefficients with a separate dimension for the sign."""
     einsum_args = (self.reverse_einsum_arg_order, self.transform_precision)
 
     if self.resolved_fourier_method == 'fft':
       # quadrature weights are folded into the forward FFT scale
-      x = self._fourier_fft(x)
-    else:
-      x = self.basis.w * x
-      if self.stacked_fourier_transforms:
-        x = jax.named_call(_transform_einsum, name='fwd_fourier')(
-            'ism,...ij->...smj', self.basis.f, x, mesh, *einsum_args
-        )
-      else:
-        x = jax.named_call(_transform_einsum, name='fwd_fourier')(
-            'im,...ij->...mj', self.basis.f, x, mesh, *einsum_args
-        )
-        x = _unstack_m(x, mesh)
+      return self._fourier_fft(x)
+    x = self.basis.w * x
+    if self.stacked_fourier_transforms:
+      return jax.named_call(_transform_einsum, name='fwd_fourier')(
+          'ism,...ij->...smj', self.basis.f, x, mesh, *einsum_args
+      )
+    x = jax.named_call(_transform_einsum, name='fwd_fourier')(
+        'im,...ij->...mj', self.basis.f, x, mesh, *einsum_args
+    )
+    return _unstack_m(x, mesh)
+
+  def _forward_legendre(self, x, mesh):
+    einsum_args = (self.reverse_einsum_arg_order, self.transform_precision)
     x = jax.named_call(_transform_einsum, name='fwd_legendre')(
         'mjl,...smj->...sml', self.basis.p_fwd, x, mesh, *einsum_args
     )
-    x = _stack_m(x, mesh)
-    return x
+    return _stack_m(x, mesh)
 
   def longitudinal_derivative(self, x: Array) -> Array:
     return _fourier_derivative_for_real_basis_with_zero_imag(x, self.spmd_mesh)
@@ -1472,6 +1557,14 @@ class Grid:
         self.spherical_harmonics.transform, self.spmd_mesh
     )
     return pytree_utils.tree_map_over_nonscalars(f, z)  # pyrefly: ignore[bad-argument-type]
+
+  @jax.named_call
+  def to_modal_with_longitudinal_derivative(self, x: Array, y: Array) -> Array:
+    """Returns `to_modal(x) + d_dlon(to_modal(y))`, but faster."""
+    x, padding = _vertical_pad(x, self.spmd_mesh)
+    y, _ = _vertical_pad(y, self.spmd_mesh)
+    transform = self.spherical_harmonics.transform_with_longitudinal_derivative
+    return _vertical_crop(transform(x, y), padding)
 
   @jax.named_call
   def laplacian(self, x: Array) -> jnp.ndarray:

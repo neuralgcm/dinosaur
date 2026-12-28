@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from dinosaur import coordinate_systems
 from dinosaur import hybrid_coordinates
@@ -851,6 +851,32 @@ class PrimitiveEquationsBase(time_integration.ImplicitExplicitODE):
     modal_terms = -div_sec_lat(u * scalar, v * scalar, self.coords.horizontal)
     return nodal_terms, modal_terms
 
+  @jax.named_call
+  def scalar_tendency(
+      self, scalar: Array, nodal_tendency: Array | float, aux_state: Any
+  ) -> Array:
+    """Computes the modal tendency of `scalar`.
+
+    Up to rounding this is `to_modal(nodal_tendency + a) + b` with the terms
+    `a, b = horizontal_scalar_advection(scalar, aux_state)`, but it needs one
+    Legendre transform less.
+
+    Args:
+      scalar: nodal values of the scalar.
+      nodal_tendency: nodal tendency due to all but horizontal advection.
+      aux_state: diagnostic state.
+
+    Returns:
+      The sum of both tendencies in the modal basis.
+    """
+    grid = self.coords.horizontal
+    u, v = aux_state.cos_lat_u
+    flux_u, flux_v = (x * scalar * grid.sec2_lat / grid.radius for x in (u, v))
+    tendency = grid.to_modal_with_longitudinal_derivative(
+        scalar * aux_state.divergence + nodal_tendency, -flux_u
+    )
+    return tendency - grid.sec_lat_d_dlat_cos2(grid.to_modal(flux_v))
+
   def _get_geopotential_diff(
       self,
       temperature_diff: Array,
@@ -1231,15 +1257,6 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     # tendencies in nodal domain
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(aux_state)
@@ -1260,15 +1277,16 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     divergence_tendency = (
         divergence_dot + kinetic_energy_tendency + orography_tendency
     )
-    temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+    temperature_tendency = self.scalar_tendency(
+        aux_state.temperature_variation,
+        dT_dt_vertical + dT_dt_adiabatic,
+        aux_state,
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -1321,15 +1339,6 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
         aux_state, include_coriolis=False, include_pressure_gradient=False
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -1347,15 +1356,14 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency),
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )
@@ -2058,6 +2066,37 @@ def _semi_lagrangian_nonadvective_and_velocities(
   return tendency, base.nodal_velocities(equation, modal_only, aux_state)
 
 
+def transport_vertical_nodes(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> semi_lagrangian.VerticalNodes:
+  """The levels between which semi-Lagrangian transport interpolates."""
+  if isinstance(equation, SemiLagrangianPrimitiveEquationsHybrid):
+    return equation._reference_vertical_nodes
+  return equation._vertical_nodes
+
+
+def resolve_max_vertical_shift(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> int | None:
+  """The vertical limit in levels, also if the equation has 'auto'."""
+  if equation.max_vertical_shift != 'auto':
+    return equation.max_vertical_shift
+  centers = transport_vertical_nodes(equation).centers
+  return semi_lagrangian.default_max_vertical_shift(centers)
+
+
+def _validate_limits(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> None:
+  semi_lagrangian.validate_window_shift('max_lat_shift', equation.max_lat_shift)
+  semi_lagrangian.validate_window_shift(
+      'max_vertical_shift', resolve_max_vertical_shift(equation)
+  )
+
+
 def _semi_lagrangian_departure_points(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
@@ -2080,7 +2119,7 @@ def _semi_lagrangian_departure_points(
           initial_guess=None if no_guess else initial_guess.full,
           method=equation.interpolation_method,
           max_lat_shift=equation.max_lat_shift,
-          max_vertical_shift=equation.max_vertical_shift,
+          max_vertical_shift=resolve_max_vertical_shift(equation),
       ),
       horizontal=semi_lagrangian.horizontal_departure_points(
           velocities.u_mean,
@@ -2200,7 +2239,7 @@ def _transport_winds_temperature_and_tracers(
   grid = equation.coords.horizontal
   options = dict(
       vertical_order=equation.vertical_interpolation_order,
-      max_vertical_shift=equation.max_vertical_shift,
+      max_vertical_shift=resolve_max_vertical_shift(equation),
   )
   wind_options = dict(
       planetary_rotation_rate=equation._planetary_rotation_rate, **options
@@ -2294,7 +2333,7 @@ def _transport_winds_temperature_and_tracers(
         vertical_nodes,
         interpolator(limited=False, order='linear'),
         vertical_order='linear',
-        max_vertical_shift=equation.max_vertical_shift,
+        max_vertical_shift=resolve_max_vertical_shift(equation),
     )
   return u, v, temperature_variation, transported_tracers, low_order_tracers
 
@@ -2633,16 +2672,22 @@ class SemiLagrangianPrimitiveEquations(
       operating points (approaching the convergence margin
       dt·max‖∇V‖ < 1) also need at least 2: the warm start cannot rescue
       a barely-contracting iteration.
-    interpolation_method: 'gather', 'matmul', or None (auto-selects 'matmul'
-      on TPU or when `coords.spmd_mesh` shards a spatial axis, and 'gather'
-      otherwise).
+    interpolation_method: 'gather', 'matmul', 'pallas' or None, which selects
+      the fastest one that applies (see `semi_lagrangian.interpolate_3d`).
     max_lat_shift: maximum meridional displacement per step, in latitude
       cells: departure points further from their arrival row are clamped to
       this window (and trajectory midpoints to half of it) on every
       interpolation method, and 'matmul' builds its stencils in it (see
-      `semi_lagrangian.interpolate_3d`). None disables the limit.
+      `semi_lagrangian.interpolate_3d`). None disables the limit. The
+      default of 2 allows for a wind of two cells per time step: 115 m/s with
+      steps of 30 minutes and cells of 104 km. Raise it for relatively longer
+      steps. `semi_lagrangian_limits.limits_for_speeds` chooses it for a time
+      step.
     max_vertical_shift: maximum vertical displacement per step, in levels,
-      with the same meaning (None disables the limit).
+      with the same meaning (None disables the limit). 'auto' is the number of
+      levels in 180 hPa, which allows for 10 Pa/s with steps of 30 minutes: 6
+      of 32 or 13 of 64 of ECMWF's levels. Compare both limits with the
+      displacements of a state by `semi_lagrangian_limits.displacements`.
   """
 
 
@@ -2665,10 +2710,10 @@ class SemiLagrangianPrimitiveEquations(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
-  max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+  max_vertical_shift: int | None | Literal['auto'] = dataclasses.field(
+      default='auto', kw_only=True
   )
 
   def __post_init__(self):
@@ -2678,10 +2723,7 @@ class SemiLagrangianPrimitiveEquations(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    semi_lagrangian.validate_window_shift('max_lat_shift', self.max_lat_shift)
-    semi_lagrangian.validate_window_shift(
-        'max_vertical_shift', self.max_vertical_shift
-    )
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
@@ -3816,15 +3858,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(
         aux_state, nodal_surface_pressure, vertical_coeffs=vertical_coeffs
@@ -3853,17 +3886,20 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         + geopotential_tendency_residual
     )
     temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+        self.scalar_tendency(
+            aux_state.temperature_variation,
+            dT_dt_vertical + dT_dt_adiabatic,
+            aux_state,
+        )
         + self._implicit_temperature_complement(state)
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)[
         jnp.newaxis, ...
     ]
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -3902,15 +3938,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         include_pressure_gradient=False,
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -3934,15 +3961,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency)[jnp.newaxis, ...],
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )
@@ -4325,10 +4351,10 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
-  max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+  max_vertical_shift: int | None | Literal['auto'] = dataclasses.field(
+      default='auto', kw_only=True
   )
 
   def __post_init__(self):
@@ -4338,10 +4364,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    semi_lagrangian.validate_window_shift('max_lat_shift', self.max_lat_shift)
-    semi_lagrangian.validate_window_shift(
-        'max_vertical_shift', self.max_vertical_shift
-    )
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
