@@ -89,12 +89,18 @@ from jax import lax
 from jax.experimental import layout as jax_layout
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.extend import core
-from jax.interpreters import ad
-from jax.interpreters import batching
-from jax.interpreters import mlir
 import jax.numpy as jnp
 import numpy as np
+
+try:
+  from jax.experimental import hijax  # pylint: disable=g-import-not-at-top
+
+  _Primitive = hijax.HiPrim
+except (ImportError, AttributeError) as e:
+  raise ImportError(
+      "method='pallas', the default on TPU, needs JAX 0.12 or later."
+      " method='gather' does not, but is slow on TPU."
+  ) from e
 
 Array = typing.Array
 P = jax.sharding.PartitionSpec
@@ -1688,7 +1694,7 @@ def _chunks(layout: _KernelLayout, tables, two_rings: bool):
     )
 
 
-#  Differentiation. The kernels are a JAX primitive, of which `name` is one of:
+#  Differentiation. The kernels are a hijax primitive, whose `name` is one of:
 #
 #    interpolate(fields, queries, tables)
 #    push_forward(fields, queries, tables, field_tangents, query_tangents)
@@ -1706,9 +1712,6 @@ def _chunks(layout: _KernelLayout, tables, two_rings: bool):
 #  bound. `layout.output_mask` gives these outputs.
 #
 #  The tables are taken as constant.
-
-_NUM_LINEAR = {'interpolate': 1, 'push_forward': 2, 'pull_back': 1, 'spread': 1}
-
 
 def _evaluate(name: str, layout: _KernelLayout, interpret: bool, *args):
   """Calls the kernel, once per group of channels."""
@@ -1743,198 +1746,142 @@ def _evaluate(name: str, layout: _KernelLayout, interpret: bool, *args):
   )
 
 
-_kernel_p = core.Primitive('semi_lagrangian_pallas')
-_kernel_p.multiple_results = True
+class _Kernel(_Primitive):
+  """One of the functions above.
 
-
-def _bind(name: str, layout: _KernelLayout, interpret: bool, *args, batch=()):
-  """Applies the primitive.
-
-  Args:
-    name: which function, see above.
+  Attributes:
+    name: which function.
     layout: static geometry of the kernel.
     interpret: whether to run the Pallas interpreter.
-    *args: arguments of the function.
-    batch: one item per batch axis: whether the tables have it too. The others
-      always do. Batch axes come first; the last item is for the first axis.
-
-  Returns:
-    The results of the function.
+    batch_axes: one item per batch axis: whether the tables have it too. The
+      others always do. Batch axes come first; the last item is for the first.
+    tables: position of the tables among the arguments.
+    linear: positions of the arguments in which the function is linear.
   """
-  leaves, structure = jax.tree.flatten(args)
-  results = _kernel_p.bind(
-      *leaves,
-      name=name,
-      layout=layout,
-      interpret=interpret,
-      structure=structure,
-      batch=batch,
-  )
-  if name == 'pull_back':
-    return list(results[:-3]), _Queries(*results[-3:])
-  return list(results) if name == 'spread' else results[0]
 
+  def __init__(self, name, layout, interpret, batch_axes, args):
+    self.tables = 1 if name == 'spread' else 2
+    self.linear = {
+        'interpolate': () if layout.limited else (0,),
+        'push_forward': (3, 4),
+        'pull_back': (3,),
+        'spread': (2,),
+    }[name]
+    self.in_avals = jax.tree.map(jax.typeof, args)
+    query = self.in_avals[self.tables - 1].lon
+    batch_shape = query.shape[: len(batch_axes)]
+    num_rows, size, _ = query.shape[len(batch_axes) :]
 
-def _batched(function, batch, tables_index: int, num_args: int):
-  """Maps `function` over the batch axes."""
-  for tables in batch:
-    axes = [0] * num_args
-    if not tables:
-      axes[tables_index] = None
-    function = jax.vmap(function, tuple(axes))
-  return function
+    def array(shape):
+      return query.update(shape=batch_shape + shape)
 
-
-def _tables_index(name: str) -> int:
-  return 1 if name == 'spread' else 2
-
-
-def _kernel_impl(*leaves, name, layout, interpret, structure, batch):
-  args = jax.tree.unflatten(structure, leaves)
-  function = functools.partial(_evaluate, name, layout, interpret)
-  function = _batched(function, batch, _tables_index(name), len(args))
-  return jax.tree.leaves(function(*args))
-
-
-def _kernel_abstract_eval(*leaves, name, layout, interpret, structure, batch):
-  """Shapes of the results."""
-  del interpret
-  args = jax.tree.unflatten(structure, leaves)
-  query = args[_tables_index(name) - 1][0]
-  batch_shape, (num_rows, size, _) = query.shape[: len(batch)], query.shape[-3:]
-  out = (num_rows, _channels(layout) * size, _LANES)
-  shapes = {
-      'interpolate': [out],
-      'push_forward': [out],
-      'pull_back': _field_shapes(layout) + [query.shape[-3:]] * 3,
-      'spread': _field_shapes(layout),
-  }[name]
-  return [query.update(shape=batch_shape + shape) for shape in shapes]
-
-
-def _kernel_batching(leaves, dims, *, name, structure, batch, **params):
-  """Adds a batch axis to all arguments, except for tables without one."""
-  size = next(x.shape[d] for x, d in zip(leaves, dims) if d is not None)
-
-  def add_axis(x, d):
-    if d is None:
-      return jnp.broadcast_to(x, (size,) + x.shape)
-    return jnp.moveaxis(x, d, 0)
-
-  is_table = _is_argument(structure, _tables_index(name))
-  batched_tables = any(d is not None for d, t in zip(dims, is_table) if t)
-  leaves = [
-      x if table and not batched_tables else add_axis(x, d)
-      for x, d, table in zip(leaves, dims, is_table)
-  ]
-  results = _kernel_p.bind(
-      *leaves,
-      name=name,
-      structure=structure,
-      batch=batch + (batched_tables,),
-      **params,
-  )
-  return results, [0] * len(results)
-
-
-def _is_argument(structure, index: int) -> list[bool]:
-  """Whether each leaf belongs to the argument `index`."""
-  leaves = range(structure.num_leaves)
-  selected = jax.tree.leaves(jax.tree.unflatten(structure, leaves)[index])
-  return [n in selected for n in leaves]
-
-
-def _kernel_jvp(
-    leaves, leaf_tangents, *, name, layout, interpret, structure, batch
-):
-  """The value and derivative along `leaf_tangents`."""
-  args = jax.tree.unflatten(structure, leaves)
-  bind = functools.partial(_bind, batch=batch)
-  value = bind(name, layout, interpret, *args)
-  active = [not isinstance(t, ad.Zero) for t in leaf_tangents]
-  linear = [False] * len(leaves)
-  for n in range(len(args) - _NUM_LINEAR[name], len(args)):
-    if name != 'interpolate':
-      linear = [a or b for a, b in zip(linear, _is_argument(structure, n))]
-  if name == 'interpolate' and not layout.limited:
-    linear = _is_argument(structure, 0)
-  tables = _is_argument(structure, _tables_index(name))
-  active = [a and not t for a, t in zip(active, tables)]
-
-  if not any(active):
-    tangent = jax.tree.map(jnp.zeros_like, value)
-  elif all(l for a, l in zip(active, linear) if a):
-    new = [
-        ad.instantiate_zeros(t) if l else x
-        for x, t, l in zip(leaves, leaf_tangents, linear)
-    ]
-    new = jax.tree.unflatten(structure, new)
-    tangent = bind(name, layout, interpret, *new)
-  elif name == 'interpolate':
-    new = [ad.instantiate_zeros(t) for t in leaf_tangents]
-    d_fields, d_queries, _ = jax.tree.unflatten(structure, new)
-    tangent = bind(
-        'push_forward', layout, interpret, *args, d_fields, d_queries
+    if name in ('interpolate', 'push_forward'):
+      self.out_aval = array((num_rows, _channels(layout) * size, _LANES))
+    else:
+      self.out_aval = [array(shape) for shape in _field_shapes(layout)]
+      if name == 'pull_back':
+        self.out_aval = self.out_aval, _Queries(query, query, query)
+    self.params = dict(
+        name=name, layout=layout, interpret=interpret, batch_axes=batch_axes
     )
-  else:
-    function = functools.partial(_EXPANSIONS[name], layout, interpret)
-    function = _batched(function, batch, _tables_index(name), len(args))
+    super().__init__()
+
+  def batched(self, function):
+    """Maps `function` over the batch axes."""
+    for tables in self.batch_axes:
+      axes = [0] * len(self.in_avals)
+      if not tables:
+        axes[self.tables] = None
+      function = jax.vmap(function, tuple(axes))
+    return function
+
+  def expand(self, *args):
+    function = functools.partial(
+        _evaluate, self.name, self.layout, self.interpret
+    )
+    return self.batched(function)(*args)
+
+  def batch(self, axis_data, args, dims):
+    """Adds a batch axis to all arguments, except for tables without one."""
+    tables_have_it = bool(jax.tree.leaves(dims[self.tables]))
+    args = [
+        hijax.bdims_at_front(axis_data, x, d)
+        if n != self.tables or tables_have_it
+        else x
+        for n, (x, d) in enumerate(zip(args, dims))
+    ]
+    batch_axes = self.batch_axes + (tables_have_it,)
+    return self.bind(self.name, *args, batch_axes=batch_axes), 0
+
+  def jvp(self, primals, tangents):
+    is_zero = lambda t: isinstance(t, hijax.Zero)
+    active = [
+        n
+        for n, t in enumerate(tangents)
+        if n != self.tables
+        and not all(map(is_zero, jax.tree.leaves(t, is_leaf=is_zero)))
+    ]
+    value = self(*primals)
+    if not active:
+      return value, jax.tree.map(hijax.Zero, self.out_aval)
+
+    tangents = [
+        None
+        if n == self.tables
+        else jax.tree.map(hijax.instantiate_zeros, t, is_leaf=is_zero)
+        for n, t in enumerate(tangents)
+    ]
+    if set(active) <= set(self.linear):
+      args = [
+          tangents[n] if n in self.linear else x for n, x in enumerate(primals)
+      ]
+      return value, self(*args)
+    if self.name == 'interpolate':
+      d_fields, d_queries, _ = tangents
+      return value, self.bind('push_forward', *primals, d_fields, d_queries)
+
+    function = self.batched(
+        functools.partial(_EXPANSIONS[self.name], self.layout, self.interpret)
+    )
 
     def of_active(*xs):
-      xs = iter(xs)
-      new = [next(xs) if a else x for x, a in zip(leaves, active)]
-      return function(*jax.tree.unflatten(structure, new))
+      args = list(primals)
+      for n, x in zip(active, xs):
+        args[n] = x
+      return function(*args)
 
     _, tangent = jax.jvp(
-        of_active,
-        [x for x, a in zip(leaves, active) if a],
-        [t for t, a in zip(leaf_tangents, active) if a],
+        of_active, [primals[n] for n in active], [tangents[n] for n in active]
     )
-  return jax.tree.leaves(value), jax.tree.leaves(tangent)
+    return value, tangent
+
+  lin, linearized = hijax.linearize_from_jvp
+  vjp_fwd, vjp_bwd_retval = hijax.vjp_from_lin
+
+  def transpose(self, out_ct, *args):
+    is_zero = lambda t: isinstance(t, hijax.Zero)
+    ct = jax.tree.map(hijax.instantiate_zeros, out_ct, is_leaf=is_zero)
+    if self.name == 'interpolate':
+      cts = [self.bind('spread', *args[1:], ct)]
+    elif self.name == 'push_forward':
+      cts = self.bind('pull_back', *args[:3], ct)
+    elif self.name == 'pull_back':
+      cts = [self.bind('push_forward', *args[:3], *ct)]
+    else:
+      cts = [self.bind('interpolate', ct, *args[:2])]
+    for n, ct in zip(self.linear, cts, strict=True):
+      jax.tree.map(lambda x, y: x.accum(y), args[n], ct)
+
+  def bind(self, name, *args, batch_axes=None):
+    """Applies another function of the same kernel."""
+    if batch_axes is None:
+      batch_axes = self.batch_axes
+    return _Kernel(name, self.layout, self.interpret, batch_axes, args)(*args)
 
 
-def _kernel_transpose(cts, *leaves, name, layout, interpret, structure, batch):
-  """Cotangents of the arguments in which the function is linear."""
-  cts = [ad.instantiate_zeros(ct) for ct in cts]
-  args = jax.tree.unflatten(structure, leaves)
-  bind = functools.partial(_bind, batch=batch)
-  if name == 'interpolate':
-    assert not layout.limited
-    result = bind('spread', layout, interpret, *args[1:], *cts), None, None
-  elif name == 'push_forward':
-    result = bind('pull_back', layout, interpret, *args[:3], *cts)
-    result = None, None, None, *result
-  elif name == 'pull_back':
-    ct = bind(
-        'push_forward',
-        layout,
-        interpret,
-        *args[:3],
-        cts[:-3],
-        _Queries(*cts[-3:]),
-    )
-    result = None, None, None, ct
-  else:
-    ct = bind('interpolate', layout, interpret, cts, *args[:2])
-    result = None, None, ct
-  flat = []
-  for n, x in enumerate(result):
-    size = sum(_is_argument(structure, n))
-    flat += [None] * size if x is None else jax.tree.leaves(x)
-  return [
-      ct if isinstance(x, ad.UndefinedPrimal) else None
-      for x, ct in zip(leaves, flat)
-  ]
-
-
-_kernel_p.def_impl(_kernel_impl)
-_kernel_p.def_abstract_eval(_kernel_abstract_eval)
-batching.primitive_batchers[_kernel_p] = _kernel_batching
-ad.primitive_jvps[_kernel_p] = _kernel_jvp
-ad.primitive_transposes[_kernel_p] = _kernel_transpose
-mlir.register_lowering(
-    _kernel_p, mlir.lower_fun(_kernel_impl, multiple_results=True)
-)
+def _bind(name: str, layout: _KernelLayout, interpret: bool, *args):
+  """Applies a `_Kernel` without batch axes."""
+  return _Kernel(name, layout, interpret, (), args)(*args)
 
 
 #  Expansions of the functions above in terms of `interpolate` and `spread`.

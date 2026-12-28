@@ -30,13 +30,17 @@ from dinosaur import primitive_equations
 from dinosaur import scales
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_limits
-from dinosaur import semi_lagrangian_pallas
-from dinosaur import semi_lagrangian_pallas_test
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+try:
+  from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
+  from dinosaur import semi_lagrangian_pallas_test  # pylint: disable=g-import-not-at-top
+except ImportError as e:  # JAX is too old.
+  raise absltest.unittest.SkipTest(str(e))
 
 _NUM_DEVICES = 8
 

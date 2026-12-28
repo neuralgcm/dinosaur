@@ -31,7 +31,6 @@ from dinosaur import primitive_equations_states
 from dinosaur import scales
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_gather
-from dinosaur import semi_lagrangian_pallas
 from dinosaur import spherical_harmonic
 from dinosaur import time_integration
 from dinosaur import units
@@ -39,6 +38,11 @@ from dinosaur import xarray_utils
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+try:
+  from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
+except ImportError as e:  # JAX is too old.
+  raise absltest.unittest.SkipTest(str(e))
 
 # Tolerance relative to the standard deviation of the (white noise) fields. A
 # float32 longitude is only accurate to about 1e-5 of a grid cell, over which
