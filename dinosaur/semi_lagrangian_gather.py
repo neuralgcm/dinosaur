@@ -24,7 +24,7 @@ Without limits, it needs everything.
 """
 
 from dinosaur import lagrange_interpolation
-from dinosaur import semi_lagrangian_matmul
+from dinosaur import semi_lagrangian_sharding
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
@@ -65,7 +65,7 @@ def _run(
     max_vertical_shift: limit of the displacements that `level_bounds` ensures.
     vertical: whether there is vertical interpolation.
   """
-  mesh = semi_lagrangian_matmul.spatial_mesh(grid)
+  mesh = semi_lagrangian_sharding.spatial_mesh(grid)
   if mesh is None or queries[0].shape[1:] != grid.nodal_shape:
     return function(fields, queries, constants, lat_bounds, level_bounds)
 
@@ -74,28 +74,28 @@ def _run(
   num_levels = queries[0].shape[0]
   if max_vertical_shift is None:
     max_vertical_shift = num_levels
-  z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh) if num_levels > 1 else 1
+  z_shards = 1
+  if num_levels > 1:
+    z_shards = semi_lagrangian_sharding.level_shards(mesh)
   z_axis = 'z' if z_shards > 1 else None
 
   def pad(x, axis):
-    size = semi_lagrangian_matmul._round_to_multiple(x.shape[axis], z_shards)
-    return semi_lagrangian_matmul._edge_pad_levels(jnp.asarray(x), axis, size)
+    return semi_lagrangian_sharding.pad_levels(jnp.asarray(x), axis, z_shards)
 
   def on_shard(fields, queries, *args):
     buffers = []
     for x, size in zip(fields, sizes):
-      x, _, row = semi_lagrangian_matmul._gather_longitude_and_lat_halo(
-          x, grid, max_lat_shift, mesh.shape['x']
+      x, row = semi_lagrangian_sharding.gather_longitude_and_lat_halo(
+          x, grid, max_lat_shift
       )
       level = None
       if vertical:
-        x, _, level, _ = semi_lagrangian_matmul._gather_z_with_halo(
+        x, level = semi_lagrangian_sharding.gather_level_halo(
             x,
             z_shards=z_shards,
             n_src=size,
             n_src_padded=x.shape[1] * z_shards,
             n_query=num_levels,
-            n_query_loc=queries[0].shape[0],
             max_vertical_shift=max_vertical_shift,
         )
         level = jnp.asarray(level)
@@ -106,7 +106,7 @@ def _run(
 
   sizes = [x.shape[1] for x in fields]
   field_spec = P(None, z_axis, 'x', 'y')
-  results = semi_lagrangian_matmul._shard_map(
+  results = semi_lagrangian_sharding.shard_map(
       on_shard,
       mesh,
       in_specs=(
@@ -147,8 +147,8 @@ def interpolate_2d(
 ) -> jax.Array:
   """Interpolates [C, levels, nx, ny] `fields` at [levels, *points].
 
-  Grid-aligned queries are clamped to the window of `max_lat_shift` (if not
-  None), exactly as the 'matmul' method clamps them.
+  Grid-aligned queries are clamped to the window of `max_lat_shift`, if it is
+  not None.
   """
   lat_bounds = None
   if max_lat_shift is not None and lon.shape[1:] == grid.nodal_shape:
@@ -205,10 +205,7 @@ def interpolate_3d(
     max_vertical_shift: int | None,
     **kwargs,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """`lagrange_interpolation.interpolate_3d_gather` with clamped queries.
-
-  Windowed queries are clamped exactly as the 'matmul' method clamps them.
-  """
+  """`lagrange_interpolation.interpolate_3d_gather` with clamped queries."""
   lat_bounds = level_bounds = None
   if lagrange_interpolation.is_windowed_3d(
       lon, grid, max_lat_shift, max_vertical_shift
@@ -264,8 +261,7 @@ def interpolate_3d_wind_and_sigma_dot(
 ) -> tuple[jax.Array, jax.Array]:
   """Trilinear interpolation of [C, levels, ...] and [levels + 1, ...] fields.
 
-  With both shifts given, the queries are clamped to the same windows as in
-  `semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot`.
+  With both shifts given, the queries are clamped to their windows.
   """
   lat_bounds, level_bounds = None, (None, None)
   if lagrange_interpolation.is_windowed_3d(

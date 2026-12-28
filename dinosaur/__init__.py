@@ -28,7 +28,6 @@ import dinosaur.radiation
 import dinosaur.scales
 import dinosaur.semi_lagrangian
 import dinosaur.semi_lagrangian_limits
-import dinosaur.semi_lagrangian_matmul
 import dinosaur.shallow_water
 import dinosaur.shallow_water_states
 import dinosaur.sigma_coordinates

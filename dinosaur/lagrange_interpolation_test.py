@@ -36,19 +36,14 @@ def _queries(grid, shape, seed):
 
 class StencilTest(parameterized.TestCase):
 
-  @parameterized.product(order=('linear', 'cubic'), backend=('cpu', 'tpu'))
-  def test_horizontal_stencil(self, order, backend):
+  @parameterized.parameters('linear', 'cubic')
+  def test_horizontal_stencil(self, order):
     grid = spherical_harmonic.Grid.T21()
     lon, sin_lat = _queries(grid, (50,), seed=0)
-    with mock.patch.object(
-        lagrange_interpolation, 'target_platform', return_value=backend
-    ):
-      plain = lagrange_interpolation.horizontal_stencil(
-          grid, lon, sin_lat, order
-      )
-      stencil = lagrange_interpolation.horizontal_stencil(
-          grid, lon, sin_lat, order, include_linear_fractions=True
-      )
+    plain = lagrange_interpolation.horizontal_stencil(grid, lon, sin_lat, order)
+    stencil = lagrange_interpolation.horizontal_stencil(
+        grid, lon, sin_lat, order, include_linear_fractions=True
+    )
     points = 2 if order == 'linear' else 4
     self.assertLen(stencil.lon_indices, points)
     self.assertLen(stencil.lat_weights, points)
@@ -73,8 +68,8 @@ class StencilTest(parameterized.TestCase):
     for alpha in (alpha_lon, alpha_lat):
       self.assertTrue(np.all(alpha >= -1e-5) and np.all(alpha <= 1 + 1e-5))
 
-  @parameterized.product(order=('linear', 'cubic'), backend=('cpu', 'tpu'))
-  def test_vertical_stencil(self, order, backend):
+  @parameterized.parameters('linear', 'cubic')
+  def test_vertical_stencil(self, order):
     nodes = jnp.asarray(
         sigma_coordinates.SigmaCoordinates.equidistant(8).centers, jnp.float32
     )
@@ -84,12 +79,9 @@ class StencilTest(parameterized.TestCase):
         sigma,
         nodes,
         order,
-        is_tpu=backend == 'tpu',
         include_linear_fractions=True,
     )
-    plain = lagrange_interpolation.vertical_stencil(
-        sigma, nodes, order, is_tpu=backend == 'tpu'
-    )
+    plain = lagrange_interpolation.vertical_stencil(sigma, nodes, order)
     self.assertIsNone(plain.linear_fraction)
     np.testing.assert_allclose(sum(stencil.weights), 1.0, atol=1e-5)
     clipped = np.clip(sigma, nodes[0], nodes[-1])
@@ -133,18 +125,16 @@ class StencilTest(parameterized.TestCase):
 
 class LookupTest(parameterized.TestCase):
 
-  @parameterized.product(
-      num_nodes=(2, 65, 128, 129, 200, 600), is_tpu=(False, True)
-  )
-  def test_searchsorted(self, num_nodes, is_tpu):
+  @parameterized.parameters(2, 65, 128, 129, 200, 600)
+  def test_searchsorted(self, num_nodes):
     rng = np.random.default_rng(0)
     nodes = np.sort(rng.normal(size=num_nodes)).astype(np.float32)
     # Queries on the nodes and beyond both ends too.
     x = np.concatenate([rng.normal(size=988 - num_nodes), nodes, [-9.0, 9.0]])
     x = x.astype(np.float32).reshape(1, 2, -1)
-    actual = jax.jit(
-        lagrange_interpolation._searchsorted_right_minus_one, static_argnums=2
-    )(jnp.asarray(nodes), jnp.asarray(x), is_tpu)
+    actual = jax.jit(lagrange_interpolation._searchsorted_right_minus_one)(
+        jnp.asarray(nodes), jnp.asarray(x)
+    )
     expected = np.searchsorted(nodes, x, side='right') - 1
     np.testing.assert_array_equal(actual, expected)
 
@@ -251,7 +241,7 @@ def _dense_gather(
       grid, lon, sin_lat, order, include_linear_fractions=True
   )
   vertical = lagrange_interpolation.vertical_stencil(
-      sigma, nodes, order, is_tpu=False, include_linear_fractions=True
+      sigma, nodes, order, include_linear_fractions=True
   )
   extended = lagrange_interpolation.extend_with_pole_halo(fields, grid)
   stack = lambda x: jnp.stack(x, axis=-1)
@@ -532,7 +522,9 @@ class GatherDerivativesTest(parameterized.TestCase):
     # The members share the gathers and scatters: there are no more of them.
     def count(fn, args):
       jaxpr = str(jax.make_jaxpr(fn)(*args))
-      return {op: jaxpr.count(op + '[') for op in ('gather', 'scatter-add')}
+      # vmap turns dynamic slices into gathers.
+      reads = jaxpr.count('gather[') + jaxpr.count('dynamic_slice[')
+      return {'reads': reads, 'scatter-add': jaxpr.count('scatter-add[')}
 
     first = members[0]
     unbatched = count(

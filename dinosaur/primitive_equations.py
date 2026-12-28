@@ -2672,13 +2672,13 @@ class SemiLagrangianPrimitiveEquations(
       operating points (approaching the convergence margin
       dt·max‖∇V‖ < 1) also need at least 2: the warm start cannot rescue
       a barely-contracting iteration.
-    interpolation_method: 'gather', 'matmul', 'pallas' or None, which selects
-      the fastest one that applies (see `semi_lagrangian.interpolate_3d`).
+    interpolation_method: 'gather', 'pallas' or None, which selects 'pallas' on
+      TPU and 'gather' elsewhere (see `semi_lagrangian.interpolate_3d`).
     max_lat_shift: maximum meridional displacement per step, in latitude
       cells: departure points further from their arrival row are clamped to
-      this window (and trajectory midpoints to half of it) on every
-      interpolation method, and 'matmul' builds its stencils in it (see
-      `semi_lagrangian.interpolate_3d`). None disables the limit. The
+      this window (and trajectory midpoints to half of it) by every
+      interpolation method (see `semi_lagrangian.interpolate_3d`). None
+      disables the limit, which 'pallas' does not support. The
       default of 2 allows for a wind of two cells per time step: 115 m/s with
       steps of 30 minutes and cells of 104 km. Raise it for relatively longer
       steps. `semi_lagrangian_limits.limits_for_speeds` chooses it for a time

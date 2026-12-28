@@ -14,7 +14,6 @@
 
 """Integration tests for primitive_equations."""
 import functools
-import itertools
 from unittest import mock
 
 from absl.testing import absltest
@@ -29,7 +28,7 @@ from dinosaur import pytree_utils
 from dinosaur import scales
 from dinosaur import semi_lagrangian
 from dinosaur import semi_lagrangian_gather
-from dinosaur import semi_lagrangian_matmul
+from dinosaur import semi_lagrangian_sharding
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 from dinosaur import time_integration
@@ -420,13 +419,6 @@ class IntegrationTest(parameterized.TestCase):
     ref_gather_out = to_unpadded_nodal(
         make_sl_sim_fn(coords, method='gather')(init_state)
     )
-    ref_matmul_out = to_unpadded_nodal(
-        make_sl_sim_fn(coords, method='matmul')(init_state)
-    )
-    with self.subTest('gather vs matmul unsharded'):
-      assert_states_close(
-          ref_gather_out, ref_matmul_out, rtol=2e-4, range_tol=2e-4, atol=1e-5
-      )
 
     mesh_shapes = [
         ('vertical_halo_ppermute', (2, 1, 1)),
@@ -505,7 +497,6 @@ class IntegrationTest(parameterized.TestCase):
           nodal_tracers=('aerosol_0', 'aerosol_1'),
           monotone_tracers=True,
           vertical_interpolation_order='cubic',
-          interpolation_method='matmul',
       )
       step_fn = time_integration.semi_lagrangian_crank_nicolson_rk2(
           eq, time_step=dt
@@ -621,37 +612,34 @@ class IntegrationTest(parameterized.TestCase):
         max_vertical_shift=shift,
     )
 
-    def run(c, method, pad):
+    def run(c, pad):
       g = c.horizontal
       interp_3d = semi_lagrangian.interpolate_3d(
           pad(fields), g, pad(lon), pad(sin_lat), pad(sigma), centers,
-          method=method, **kw,
+          method='gather', **kw,
       )
       interp_2d = semi_lagrangian.GridInterpolator(
-          g, 'cubic', 'quasi_monotone', method=method, max_lat_shift=shift
+          g, 'cubic', 'quasi_monotone', method='gather', max_lat_shift=shift
       )(pad(fields[0]), pad(lon), pad(sin_lat))
       dep = semi_lagrangian.departure_points_3d(
           pad(u), pad(v), pad(sigma_dot), c, 1.0, iterations=2,
-          method=method, max_lat_shift=shift, max_vertical_shift=shift,
+          method='gather', max_lat_shift=shift, max_vertical_shift=shift,
       )
       outs = (interp_3d, interp_2d, dep.cartesian, dep.sigma)
       return [np.asarray(x)[..., :nx, :ny] for x in outs]
 
-    ref = run(coords, 'gather', lambda x: x)
+    ref = run(coords, lambda x: x)
     unclamped = semi_lagrangian.interpolate_3d(
         fields, grid, lon, sin_lat, sigma, centers, method='gather',
         **(kw | dict(max_lat_shift=None, max_vertical_shift=None)),
     )
     self.assertGreater(float(np.max(np.abs(unclamped - ref[0]))), 1e-2)
-    for (name, shape), method in itertools.product(
-        [
-            ('vertical_halo_ppermute', (2, 1, 1)),
-            ('horizontal_halo_ppermute', (1, 2, 4)),
-            ('full_3d_sharding', (2, 2, 2)),
-        ],
-        ['gather', 'matmul'],
-    ):
-      with self.subTest(name, method=method):
+    for name, shape in [
+        ('vertical_halo_ppermute', (2, 1, 1)),
+        ('horizontal_halo_ppermute', (1, 2, 4)),
+        ('full_3d_sharding', (2, 2, 2)),
+    ]:
+      with self.subTest(name):
         mesh = jax.sharding.Mesh(
             np.array(jax.devices()[: int(np.prod(shape))]).reshape(shape),
             axis_names=['z', 'x', 'y'],
@@ -663,21 +651,17 @@ class IntegrationTest(parameterized.TestCase):
           widths = [(0, 0)] * (x.ndim - 2) + [(0, px), (0, py)]
           return jnp.pad(x, widths, mode='edge')
 
-        out = run(dist_coords, method, pad)
+        out = run(dist_coords, pad)
         for o, r in zip(out, ref):
           np.testing.assert_allclose(
               o, r, rtol=0, atol=2e-5 * float(np.max(np.abs(r)))
           )
 
-  def test_semi_lagrangian_z_sharded_level_blocks(self):
-    """A z-sharded 3-D interpolation matches the unsharded one on TPU layouts.
+  def test_semi_lagrangian_z_sharded(self):
+    """A z-sharded 3-D interpolation matches the unsharded one.
 
-    On TPU the 'matmul' method evaluates several query levels per block, with
-    one vertical window for the block. That window is wider than a single
-    level's, and on the first and last z-shard it must stay off the halo
-    levels the cyclic exchange fills from the opposite end of the column;
-    with a level count that is not a multiple of the block length the last
-    block also reaches past the shard's own levels.
+    On the first and last z-shard, no stencil may use the halo levels that the
+    cyclic exchange fills from the opposite end of the column.
     """
     grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
     grid = spherical_harmonic.Grid.T21(**grid_kwargs)
@@ -685,7 +669,7 @@ class IntegrationTest(parameterized.TestCase):
         # (layers, z-shards, max_vertical_shift, vertical order)
         (32, 4, 6, 'cubic'),  # 8 levels per shard: exactly the halo width.
         (20, 2, 6, 'cubic'),  # 10 levels per shard.
-        (36, 4, 6, 'cubic'),  # 9 levels per shard: odd (ragged block of 2).
+        (36, 4, 6, 'cubic'),  # 9 levels per shard: odd.
         (40, 4, 6, 'cubic'),  # 10 levels per shard across interior shards.
         (32, 4, 6, 'linear'),
         (32, 4, 2, 'cubic'),
@@ -722,29 +706,18 @@ class IntegrationTest(parameterized.TestCase):
             fields, grid, lon, sin_lat, sigma, centers, method='gather',
             limiter=limiter, limiter_bound_reference=reference, **kw,
         )
-        for backend in ('cpu', 'tpu'):
-          with self.subTest(
-              layers=layers, z_shards=z_shards, shift=shift,
-              vertical_order=vertical_order, limiter=limiter, backend=backend,
-          ):
-            # The platform is read off the mesh's devices, which are CPUs
-            # here: `target_platform` is what selects the TPU layouts.
-            with mock.patch.object(
-                lagrange_interpolation,
-                'target_platform',
-                return_value=backend,
-            ):
-              jax.clear_caches()
-              actual = semi_lagrangian.interpolate_3d(
-                  fields, dist_grid, lon, sin_lat, sigma, centers,
-                  method='matmul', limiter=limiter,
-                  limiter_bound_reference=reference, **kw,
-              )
-            np.testing.assert_allclose(
-                actual, expected, rtol=0,
-                atol=2e-5 * float(np.max(np.abs(expected))),
-            )
-    jax.clear_caches()
+        with self.subTest(
+            layers=layers, z_shards=z_shards, shift=shift,
+            vertical_order=vertical_order, limiter=limiter,
+        ):
+          actual = semi_lagrangian.interpolate_3d(
+              fields, dist_grid, lon, sin_lat, sigma, centers, method='gather',
+              limiter=limiter, limiter_bound_reference=reference, **kw,
+          )
+          np.testing.assert_allclose(
+              actual, expected, rtol=0,
+              atol=2e-5 * float(np.max(np.abs(expected))),
+          )
 
   @parameterized.parameters(
       dict(shape=(1, 1, 4), layers=12, shift=2),
@@ -864,10 +837,10 @@ class IntegrationTest(parameterized.TestCase):
       batch_grid = spherical_harmonic.Grid.T21(
           spmd_mesh=mesh_of((2, 1, 1, 1)), **grid_kwargs
       )
-      self.assertIsNone(semi_lagrangian_matmul.spatial_mesh(batch_grid))
+      self.assertIsNone(semi_lagrangian_sharding.spatial_mesh(batch_grid))
       self.assertEqual(
-          semi_lagrangian._methods_to_try(None, batch_grid),
-          semi_lagrangian._methods_to_try(None, grid),
+          semi_lagrangian._implementation(None, batch_grid),
+          semi_lagrangian._implementation(None, grid),
       )
       actual = semi_lagrangian.interpolate_3d(
           fields, batch_grid, lon, sin_lat, sigma, centers, **kw
@@ -878,7 +851,7 @@ class IntegrationTest(parameterized.TestCase):
       mixed_grid = spherical_harmonic.Grid.T21(
           spmd_mesh=mesh_of((2, 1, 1, 2)), **grid_kwargs
       )
-      self.assertIsNotNone(semi_lagrangian_matmul.spatial_mesh(mixed_grid))
+      self.assertIsNotNone(semi_lagrangian_sharding.spatial_mesh(mixed_grid))
       # The shard_map is manual over 'x' and 'y' only: the batch axis of the
       # mesh stays under automatic sharding.
       actual = semi_lagrangian.interpolate_3d(
@@ -1011,11 +984,11 @@ class IntegrationTest(parameterized.TestCase):
         dist_grid = spherical_harmonic.Grid.T31(spmd_mesh=mesh, **grid_kwargs)
         self.assertEqual(dist_grid.nodal_shape, grid.nodal_shape)
         actual_3d = semi_lagrangian.interpolate_3d(
-            fields, dist_grid, lon, sin_lat, sigma, centers, method='matmul',
+            fields, dist_grid, lon, sin_lat, sigma, centers, method='gather',
             vertical_order='cubic', max_lat_shift=0, max_vertical_shift=0,
         )
         actual_2d = semi_lagrangian.GridInterpolator(
-            dist_grid, 'cubic', method='matmul', max_lat_shift=0
+            dist_grid, 'cubic', method='gather', max_lat_shift=0
         )(fields[0], lon, sin_lat)
         np.testing.assert_allclose(actual_3d, expected_3d, rtol=0, atol=2e-5)
         np.testing.assert_allclose(actual_2d, expected_2d, rtol=0, atol=2e-5)

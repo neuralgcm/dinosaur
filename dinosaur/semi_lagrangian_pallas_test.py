@@ -597,7 +597,7 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('small_grid', 16, 8, 7, 2, 'grid is too small'),
-      ('tall_window', 32, 60, 14, 30, 'scratch memory'),
+      ('tall_window', 32, 60, 14, 30, 'on-chip memory'),
   )
   def test_unsupported_inputs(
       self, num_lat, levels, lat_shift, level_shift, message
@@ -641,7 +641,7 @@ class SelectionTest(absltest.TestCase):
     interpolate = functools.partial(
         semi_lagrangian.interpolate_3d, fields, grid, *queries, nodes
     )
-    with self.assertRaisesRegex(ValueError, 'not a TPU'):
+    with self.assertRaisesRegex(ValueError, 'only runs on TPU'):
       interpolate(method='pallas')
     np.testing.assert_array_equal(interpolate(), interpolate(method='gather'))
 
@@ -655,10 +655,10 @@ class SelectionTest(absltest.TestCase):
         semi_lagrangian.GridInterpolator, grid, max_lat_shift=1
     )
     functions = {
-        'interpolate_3d_grid': lambda method: semi_lagrangian.interpolate_3d(
+        'interpolate_3d': lambda method: semi_lagrangian.interpolate_3d(
             fields, grid, *queries, nodes, method=method, **limits
         ),
-        'interpolate_2d_grid_levels': lambda method: interpolator(
+        'interpolate_2d': lambda method: interpolator(
             method=method
         )(fields[0], *queries[:2]),
         'interpolate_3d_wind_and_sigma_dot': lambda method: (
@@ -679,16 +679,13 @@ class SelectionTest(absltest.TestCase):
     ):
       for name, function in functions.items():
         with self.subTest(name):
-          expected = function('matmul')
           with mock.patch.object(semi_lagrangian_pallas, name) as kernel:
-            kernel.side_effect = semi_lagrangian_pallas.UnsupportedError
-            jax.tree.map(
-                np.testing.assert_array_equal, function(None), expected
-            )
-            with self.assertRaises(ValueError):
-              function('pallas')
-            self.assertEqual(kernel.call_count, 2)
-            function('matmul')
+            kernel.side_effect = ValueError('unsupported')
+            # There is no fallback.
+            for method in (None, 'pallas'):
+              with self.assertRaisesRegex(ValueError, 'unsupported'):
+                function(method)
+            function('gather')
             self.assertEqual(kernel.call_count, 2)
 
 

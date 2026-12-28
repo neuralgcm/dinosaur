@@ -22,9 +22,9 @@ around their arrival point, and the cell bounds of the quasi-monotone
 limiter. It also holds the 'gather' kernels, which read the stencil values
 with indexed gathers: the fast path on CPUs and GPUs.
 
-`semi_lagrangian_matmul` implements the same interpolation with matrix
-products, for TPUs. Both are the implementation of the
-public API in `semi_lagrangian` and may change without notice.
+`semi_lagrangian_pallas` implements the same interpolation with a kernel for
+TPUs. Both are the implementation of the public API in `semi_lagrangian` and may
+change without notice.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ import functools
 import math
 from typing import Literal, NamedTuple
 
-from dinosaur import jax_numpy_utils
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
@@ -48,11 +47,6 @@ Array = typing.Array
 # All `einsum`s should be done at highest available precision.
 einsum = functools.partial(jnp.einsum, precision=jax.lax.Precision.HIGHEST)
 
-# Largest 1-D node/table axis whose lookup is done with a one-hot MXU dot (or a
-# broadcast compare) instead of a scalar gather or `searchsorted`. The one-hot
-# has one column per node, so this bounds its size.
-ONE_HOT_LOOKUP_MAX_NODES = 512
-
 
 def effective_window_shift(max_shift: int) -> int:
   """Window half-width actually used: a `max_shift` of 0 is treated as 1."""
@@ -61,24 +55,21 @@ def effective_window_shift(max_shift: int) -> int:
 
 # Clamping departures to the stencil windows.
 #
-# The 'matmul' interpolation builds each grid-aligned query's stencil inside a
-# window around its arrival point; a stencil point outside that window would
-# silently get no weight. Instead, whenever windows are in use (both backends,
-# whenever the caller gives the shifts), the interpolation query is clamped
-# into the window before its stencil is built: latitude and σ are limited so
-# that the bracketing cell is at most `max(1, shift)` cells from the arrival
-# cell, the displacement limit a CFL condition would impose. Every window of
-# the 'matmul' paths (main, limiter bracketing cell, trilinear, level-blocked)
-# contains the cells this allows, so with the clamp 'matmul' and 'gather'
-# interpolate the same query and agree to rounding.
+# The 'pallas' kernel reads each grid-aligned query's stencil from a window
+# around its arrival point, whose size determines the on-chip memory it needs,
+# and sharded grids only exchange the values in it. So whenever the caller
+# gives the shifts, the interpolation query is clamped into the window before
+# its stencil is built, by both methods: latitude and σ are limited so that the
+# bracketing cell is at most `max(1, shift)` cells from the arrival cell, the
+# displacement limit a CFL condition would impose.
 #
 # The upper bound is one ulp (of the query dtype) below the first node beyond
 # the window, which keeps the bracketing cell inside the window under every
-# cell search (`searchsorted` and the TPU threshold one-hot alike) while the
+# cell search (in 'gather' and the 'pallas' kernel alike) while the
 # interpolated value is the window-edge value to rounding. The lower bound is
 # the lowest node of the lowest allowed cell, whose cell search returns that
 # cell. The clamp acts on latitude (after the arctan2 of sin_lat) and on σ
-# inside the stencil builders, so every gather, matmul and fused path clamps
+# inside the stencil builders, so every gather, kernel and fused path clamps
 # the same query, and the bounds are static per arrival row/level (no table
 # lookups or gathers in the per-query work).
 
@@ -175,7 +166,7 @@ def level_clamp_bounds(
   """Vertical clamp of grid-aligned queries, per arrival level.
 
   Query level `q` arrives at node level `k = min(q, len(nodes) - 1)` (as in
-  the 'matmul' windows). Its bracketing cell is limited to `[k - S, k + S]`
+  the windows). Its bracketing cell is limited to `[k - S, k + S]`
   (S = `max(1, max_vertical_shift)`), intersected with the `len(nodes) - 1`
   cells; so σ is clamped to `[nodes[lo_k], nodes[hi_k + 1])`, closed at the
   top when `hi_k + 1` is the last node (where σ is clipped anyway). The node
@@ -424,12 +415,10 @@ def _stencil_offsets(order: str) -> np.ndarray:
 
 
 def _searchsorted_right_minus_one(
-    nodes_1d: jax.Array, x: jax.Array, is_tpu: bool
+    nodes_1d: jax.Array, x: jax.Array
 ) -> jax.Array:
-  """`searchsorted(nodes_1d, x, side='right') - 1` without `[..., 1]` tiles."""
+  """`searchsorted(nodes_1d, x, side='right') - 1`."""
   num_nodes = nodes_1d.shape[0]
-  if num_nodes <= ONE_HOT_LOOKUP_MAX_NODES and (x.ndim <= 2 or is_tpu):
-    return (x[..., jnp.newaxis] >= nodes_1d).sum(axis=-1, dtype=jnp.int32) - 1
   # Unrolled binary search, like `searchsorted(..., method='scan_unrolled')`, but
   # the first index is a scalar here: JAX looks up the same node for all queries,
   # which XLA spends seconds on constant folding.
@@ -440,23 +429,6 @@ def _searchsorted_right_minus_one(
     node = nodes_1d[jnp.minimum(candidate, last)]
     index = jnp.where((candidate <= last) & (x >= node), candidate, index)
   return jnp.where(x >= nodes_1d[0], index, -1)
-
-
-def _tpu_step_diff_one_hot(
-    x: jax.Array, thresholds_1d: jax.Array, dtype: jnp.dtype
-) -> jax.Array:
-  """Builds the exact 1-D cell one-hot from boolean threshold step diffs."""
-  num_thresh = thresholds_1d.shape[0]
-  if num_thresh == 0:
-    return jnp.ones((*x.shape, 1), dtype=dtype)
-  ge = x[..., jnp.newaxis] >= thresholds_1d
-  if num_thresh == 1:
-    oh_bool = jnp.concatenate([~ge, ge], axis=-1)
-  else:
-    oh_bool = jnp.concatenate(
-        [~ge[..., :1], ge[..., :-1] & ~ge[..., 1:], ge[..., -1:]], axis=-1
-    )
-  return oh_bool.astype(dtype)
 
 
 def latitude_cell_table(
@@ -491,16 +463,6 @@ def latitude_cell_table(
     if include_linear_fractions:
       columns.append(1.0 / (stencil[2] - stencil[1]))
   return np.stack(columns, axis=-1)
-
-
-def _tpu_lookup(x: jax.Array, thresholds: jax.Array, table: Array) -> jax.Array:
-  """[column, ...] row of `table` for the interval that each `x` lies in."""
-  one_hot = _tpu_step_diff_one_hot(x, thresholds, x.dtype)
-  table = jnp.asarray(table, dtype=x.dtype)
-  precision = jax_numpy_utils.resolve_dot_precision(
-      None, one_hot, table, lhs_exact_in_bf16=True
-  )
-  return jnp.moveaxis(jnp.dot(one_hot, table, precision=precision), -1, 0)
 
 
 class HorizontalStencil(NamedTuple):
@@ -619,35 +581,19 @@ def horizontal_stencil(
   c_min = -int(offsets[0])
   c_max = phi_extended.size - 1 - int(offsets[-1])
   alpha_lat = None
-  is_tpu = targets_tpu(grid)
-  if is_tpu and phi_extended.size <= ONE_HOT_LOOKUP_MAX_NODES:
-    thresholds = jnp.asarray(
-        phi_extended[c_min + 1 : c_max + 1], dtype=phi.dtype
+  phi_ext_jax = jnp.asarray(phi_extended, dtype=phi.dtype)
+  lat_cell = _searchsorted_right_minus_one(phi_ext_jax, phi)
+  # Physical points always satisfy |φ| <= π/2, which keeps cubic stencils
+  # within the extended axis; clip for numerical safety only.
+  lat_cell = jnp.clip(lat_cell, c_min, c_max)
+  lat_indices = tuple(lat_cell + int(off) for off in offsets)
+  lat_nodes = tuple(phi_ext_jax[idx] for idx in lat_indices)
+  lat_weights = _lagrange_weights_tuple(phi, lat_nodes)
+  if include_linear_fractions:
+    c0_pos = c_min
+    alpha_lat = (phi - lat_nodes[c0_pos]) / (
+        lat_nodes[c0_pos + 1] - lat_nodes[c0_pos]
     )
-    table = latitude_cell_table(
-        phi_extended, order, include_linear_fractions, phi.dtype
-    )
-    lat_cell, lat_weights, alpha_lat = latitude_stencil_from_constants(
-        phi,
-        _tpu_lookup(phi, thresholds, table),
-        order,
-        include_linear_fractions,
-    )
-    lat_indices = tuple(lat_cell + int(off) for off in offsets)
-  else:
-    phi_ext_jax = jnp.asarray(phi_extended, dtype=phi.dtype)
-    lat_cell = _searchsorted_right_minus_one(phi_ext_jax, phi, is_tpu)
-    # Physical points always satisfy |φ| <= π/2, which keeps cubic stencils
-    # within the extended axis; clip for numerical safety only.
-    lat_cell = jnp.clip(lat_cell, c_min, c_max)
-    lat_indices = tuple(lat_cell + int(off) for off in offsets)
-    lat_nodes = tuple(phi_ext_jax[idx] for idx in lat_indices)
-    lat_weights = _lagrange_weights_tuple(phi, lat_nodes)
-    if include_linear_fractions:
-      c0_pos = c_min
-      alpha_lat = (phi - lat_nodes[c0_pos]) / (
-          lat_nodes[c0_pos + 1] - lat_nodes[c0_pos]
-      )
 
   return HorizontalStencil(
       lon_indices=lon_indices,
@@ -922,7 +868,6 @@ def vertical_stencil(
     sigma_nodes: Array,
     vertical_order: Literal['linear', 'cubic'],
     *,
-    is_tpu: bool,
     include_linear_fractions: bool = False,
     sigma_bounds: tuple[Array, Array] | None = None,
 ) -> VerticalStencil:
@@ -932,7 +877,6 @@ def vertical_stencil(
   given, is the `(lo, hi)` σ clamp of the queries (from
   `level_clamp_bounds`, broadcastable against `sigma`, in `sigma.dtype`);
   it lies within the node range and is applied in place of that clip.
-  `is_tpu` selects the one-hot table lookup used on TPU (`targets_tpu`).
   """
   if vertical_order not in ('linear', 'cubic'):
     raise ValueError(f'unknown {vertical_order=}')
@@ -944,21 +888,7 @@ def vertical_stencil(
   else:
     # The window bounds lie within [sigma_nodes[0], sigma_nodes[-1]].
     sigma = jnp.clip(sigma, sigma_bounds[0], sigma_bounds[1])
-  if (
-      is_tpu
-      and (vertical_order == 'linear' or num_levels >= 4)
-      and num_levels <= ONE_HOT_LOOKUP_MAX_NODES
-  ):
-    table = vertical_cell_table(sigma_nodes, vertical_order)
-    return vertical_stencil_from_constants(
-        sigma,
-        _tpu_lookup(sigma, sigma_nodes[1:-1], table),
-        num_levels,
-        vertical_order,
-        include_linear_fractions,
-    )
-
-  level_cell = _searchsorted_right_minus_one(sigma_nodes, sigma, is_tpu)
+  level_cell = _searchsorted_right_minus_one(sigma_nodes, sigma)
   level_cell = jnp.clip(level_cell, 0, num_levels - 2)
   below = sigma_nodes[level_cell]
   above = sigma_nodes[level_cell + 1]
@@ -1588,7 +1518,6 @@ def interpolate_3d_gather(
       min(c_total, max(0, trilinear_channel_start)) if need_tri else c_total
   )
   has_tri = tri_start < c_total and not (is_linear and not has_lim)
-  is_tpu = targets_tpu(grid)
 
   def stencil(coordinates, axes):
     lon, sin_lat, sigma = coordinates
@@ -1605,7 +1534,6 @@ def interpolate_3d_gather(
         sigma,
         nodes,
         vertical_order,
-        is_tpu=is_tpu,
         include_linear_fractions=has_tri,
         sigma_bounds=sigma_bounds,
     )
@@ -1732,19 +1660,16 @@ def interpolate_3d_wind_and_sigma_dot_gather(
   sd_ext, _, first_boundary = _source_buffer(sigma_dot, grid)
   lat_idx = _relative_to(h_stencil.lat_indices, first_row)
   ext_size = wind_ext.shape[-1]
-  is_tpu = targets_tpu(grid)
   lvl_c_idx, lvl_c_w, _, _, _ = vertical_stencil(
       sigma,
       jnp.asarray(centers),
       'linear',
-      is_tpu=is_tpu,
       sigma_bounds=centers_bounds,
   )
   lvl_b_idx, lvl_b_w, _, _, _ = vertical_stencil(
       sigma,
       jnp.asarray(boundaries),
       'linear',
-      is_tpu=is_tpu,
       sigma_bounds=boundaries_bounds,
   )
   lvl_c_idx = _relative_to(lvl_c_idx, first_center)

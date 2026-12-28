@@ -264,7 +264,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       @jax.jit
       def values_and_gradients(fields, *queries):
         values, vjp = jax.vjp(
-            lambda f, *q: semi_lagrangian_pallas.interpolate_2d_grid_levels(
+            lambda f, *q: semi_lagrangian_pallas.interpolate_2d(
                 f, grid, *q, order='cubic', limiter=None, max_lat_shift=2
             ),
             fields,

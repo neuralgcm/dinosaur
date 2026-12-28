@@ -15,8 +15,8 @@
 """Pallas (TPU) implementation of semi-Lagrangian interpolation.
 
 This is `method='pallas'` of the public API in `semi_lagrangian`: the same
-interpolants and the same window clamps as `method='matmul'`, evaluated by a
-custom kernel of elementwise multiply-adds instead of matrix products.
+interpolants and the same window clamps as `method='gather'`, evaluated by a
+custom kernel of elementwise multiply-adds, since TPUs are slow at gathers.
 
 Layout. A TPU vector register holds 8 sublanes by 128 lanes. The kernel spreads
 two axes over it in strides ("lifted" axes):
@@ -34,8 +34,8 @@ sublane wraps are cheap and done on the fly. Registers that reach further do the
 lane wraps on the fly, too.
 
 Stencils. The kernel gets the queries and computes their stencils itself, with
-the functions 'matmul' uses, from tables of the constants of the cells in each
-row's and level's window.
+functions of `lagrange_interpolation`, from tables of the constants of the cells
+in each row's and level's window.
 
 Adaptive windows. A register's queries depart from nearby cells. The kernel only
 loops over the cells between the first and last one they reach along each axis,
@@ -81,7 +81,7 @@ import math
 from typing import Literal, NamedTuple
 
 from dinosaur import lagrange_interpolation
-from dinosaur import semi_lagrangian_matmul
+from dinosaur import semi_lagrangian_sharding
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
@@ -2684,7 +2684,7 @@ def _interpolate_shard(
   x_shards = mesh.shape['x']
   z_shards = 1
   if level_shift is not None:
-    z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
+    z_shards = semi_lagrangian_sharding.level_shards(mesh)
   num_levels, num_lons, num_rows = queries[0].shape
   if x_shards > 1:
     # The kernel relies on longitude being periodic, so every shard along 'x'
@@ -2702,10 +2702,8 @@ def _interpolate_shard(
   pad_lon, pad_lat = grid.nodal_padding
   extended = []
   for x in values:
-    x, _, origin = (
-        semi_lagrangian_matmul._gather_longitude_and_lat_halo(  # pylint: disable=protected-access
-            x, grid, lat_shift, x_shards
-        )
+    x, origin = semi_lagrangian_sharding.gather_longitude_and_lat_halo(
+        x, grid, lat_shift
     )
     if isinstance(origin, int):
       # All rows: the halo doesn't fit in a shard, or there is padding.
@@ -2801,7 +2799,7 @@ def _interpolate(
       ),
   )
   queries = [lon, sin_lat, sigma]
-  mesh = semi_lagrangian_matmul.spatial_mesh(grid)
+  mesh = semi_lagrangian_sharding.spatial_mesh(grid)
   if mesh is None:
     queries = [
         _pin_nodal_layout(q[..., : grid.longitude_nodes, : grid.latitude_nodes])
@@ -2826,7 +2824,7 @@ def _interpolate(
         _pad_nodes(_pin_nodal_layout(x), *grid.nodal_padding) for x in results
     ]
 
-  z_axis = 'z' if semi_lagrangian_matmul.mesh_z_shards(mesh) > 1 else None
+  z_axis = 'z' if semi_lagrangian_sharding.level_shards(mesh) > 1 else None
   if max_vertical_shift is None and lon.shape[0] == 1:
     z_axis = None
   query_spec = P(z_axis, 'x', 'y')
@@ -2853,23 +2851,18 @@ def _interpolate(
     results = _interpolate_shard(values, queries, make_sources, grid, **kwargs)
     return [_pin_nodal_layout(x) for x in results]
 
-  return jax.shard_map(
+  return semi_lagrangian_sharding.shard_map(
       function,
-      mesh=mesh,
+      mesh,
       in_specs=(
           [(value_spec, P(None, None, 'x', 'y'))] * len(sources),
           [query_spec] * 3,
           jax.tree.map(lambda _: P(), constants),
       ),
       out_specs=[value_spec] * len(sources),
-      axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
       # The scratch memory of the Pallas interpreter has no axis types.
       check_vma=False,
   )(values, queries, constants)
-
-
-class UnsupportedError(ValueError):
-  """The kernel doesn't support the inputs."""
 
 
 def _check_supported(
@@ -2877,15 +2870,20 @@ def _check_supported(
     grid: spherical_harmonic.Grid,
     queries: Sequence[jax.Array],
     order: str,
-    max_lat_shift: int,
+    max_lat_shift: int | None,
     max_vertical_shift: int | None,
+    vertical: bool = True,
 ) -> None:
-  """Raises `UnsupportedError` if the kernel doesn't apply."""
-  mesh = semi_lagrangian_matmul.spatial_mesh(grid)
-  z_shards = semi_lagrangian_matmul.mesh_z_shards(mesh)
-  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift)
-  num_levels = queries[0].shape[0]
-  vertical = max_vertical_shift is not None
+  """Raises an error if the kernel can't interpolate at the queries."""
+  if not (_INTERPRET or lagrange_interpolation.targets_tpu(grid)):
+    raise ValueError("method='pallas' only runs on TPU")
+  mesh = semi_lagrangian_sharding.spatial_mesh(grid)
+  z_shards = semi_lagrangian_sharding.level_shards(mesh)
+  has_limits = max_lat_shift is not None and (
+      max_vertical_shift is not None or not vertical
+  )
+  lat_shift = lagrange_interpolation.effective_window_shift(max_lat_shift or 0)
+  num_levels = sources[0].values.shape[1]
   if not vertical and num_levels == 1:
     z_shards = 1
   arrays = [*queries, *(s.values for s in sources)]
@@ -2912,8 +2910,10 @@ def _check_supported(
     slabs = _slabs(sources, levels, grid, order, lat_shift, level_shift)
     return slabs is not None
 
-  if not (_INTERPRET or lagrange_interpolation.targets_tpu(grid)):
-    reason = 'the platform is not a TPU'
+  if not has_limits:
+    reason = 'it needs limits on the displacements'
+  elif any(q.shape != (num_levels, *grid.nodal_shape) for q in queries):
+    reason = 'it needs a query for every point and level of the fields'
   elif any(x.dtype != jnp.float32 for x in arrays):
     reason = 'not all inputs are float32'
   elif num_levels % z_shards:
@@ -2928,13 +2928,16 @@ def _check_supported(
   ):
     reason = 'the grid has too many latitudes'
   elif not fits():
-    reason = 'the windows are too large for the scratch memory of a TPU'
+    reason = 'the limits on displacements are too large for the on-chip memory'
   else:
     return
-  raise UnsupportedError(f"method='pallas' is not supported: {reason}")
+  raise ValueError(
+      f"method='pallas', the default on TPU, can't be used here: {reason}. "
+      "method='gather' can, but is slow on TPU."
+  )
 
 
-def interpolate_3d_grid(
+def interpolate_3d(
     fields_4d: jax.Array,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
@@ -2946,20 +2949,20 @@ def interpolate_3d_grid(
     limiter: str | None,
     vertical_order: Literal['linear', 'cubic'],
     limiter_bound_reference: Array | None,
-    max_lat_shift: int,
-    max_vertical_shift: int,
+    max_lat_shift: int | None,
+    max_vertical_shift: int | None,
     limited_channel_start: int = 0,
     trilinear_channel_start: int | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
+  """As the function of this name in `semi_lagrangian_gather`.
 
   Values in the padding of the nodal grid are arbitrary.
 
   Raises:
-    UnsupportedError: if the platform is not a TPU, inputs are not float32,
-      queries are not on every level of the fields, levels are not divisible by
-      the shards along 'z', or windows are too large for the grid or the scratch
-      memory.
+    ValueError: if there are no limits, the platform is not a TPU, inputs are
+      not float32, queries are not on every level of the fields, levels are not
+      divisible by the shards along 'z', or windows are too large for the grid
+      or the scratch memory.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
@@ -2974,10 +2977,6 @@ def interpolate_3d_grid(
   source = _Source(fields_4d, nodes, vertical_order, limited_start, reference)
   queries = (lon, sin_lat, sigma)
   shifts = (max_lat_shift, max_vertical_shift)
-  if lon.shape[0] != fields_4d.shape[1]:
-    raise UnsupportedError(
-        "method='pallas' needs queries at every level of the fields"
-    )
   _check_supported([source], grid, queries, order, *shifts)
 
   (values,) = _interpolate([source], grid, *queries, order, *shifts)
@@ -2997,7 +2996,7 @@ def interpolate_3d_grid(
   return values, trilinear
 
 
-def interpolate_2d_grid_levels(
+def interpolate_2d(
     fields: jax.Array,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
@@ -3005,18 +3004,20 @@ def interpolate_2d_grid_levels(
     *,
     order: str,
     limiter: str | None,
-    max_lat_shift: int,
+    max_lat_shift: int | None,
 ) -> jax.Array:
-  """As the function of this name in `semi_lagrangian_matmul`.
+  """As the function of this name in `semi_lagrangian_gather`.
 
   Raises:
-    UnsupportedError: like `interpolate_3d_grid`.
+    ValueError: like `interpolate_3d`.
   """
   num_channels = fields.shape[0]
   limited_start = num_channels if limiter is None else 0
   # There is no vertical interpolation and so no vertical nodes.
   source = _Source(fields, jnp.zeros(1, jnp.float32), 'none', limited_start)
-  _check_supported([source], grid, (lon, sin_lat), order, max_lat_shift, None)
+  _check_supported(
+      [source], grid, (lon, sin_lat), order, max_lat_shift, None, vertical=False
+  )
   sigma = jnp.zeros_like(lon)
   (values,) = _interpolate(
       [source], grid, lon, sin_lat, sigma, order, max_lat_shift, None
@@ -3034,10 +3035,10 @@ def interpolate_3d_wind_and_sigma_dot(
     centers: Array,
     boundaries: Array,
     *,
-    max_lat_shift: int,
-    max_vertical_shift: int,
+    max_lat_shift: int | None,
+    max_vertical_shift: int | None,
 ) -> tuple[jax.Array, jax.Array]:
-  """As the function of this name in `semi_lagrangian_matmul`."""
+  """As the function of this name in `semi_lagrangian_gather`."""
   sources = [
       _Source(x, jnp.asarray(nodes, jnp.float32), 'linear', x.shape[0])
       for x, nodes in ((wind, centers), (sigma_dot[jnp.newaxis], boundaries))

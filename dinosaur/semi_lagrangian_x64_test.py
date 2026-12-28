@@ -24,7 +24,6 @@ switching modes per-test inside `semi_lagrangian_test.py`.
 """
 
 import functools
-from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -1057,17 +1056,6 @@ class WindowClampFloat64Test(parameterized.TestCase):
         field, grid, lon, sin_lat, sigma, centers, method='gather',
         **kw, **windows,
     )
-    out_m = semi_lagrangian.interpolate_3d(
-        field, grid, lon, sin_lat, sigma, centers, method='matmul',
-        **kw, **windows,
-    )
-    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
-      jax.clear_caches()
-      out_t = semi_lagrangian.interpolate_3d(
-          field, grid, lon, sin_lat, sigma, centers, method='matmul',
-          **kw, **windows,
-      )
-    jax.clear_caches()
     sl_c, sg_c = _reference_clamp(
         grid, centers, sin_lat, sigma, order, shift
     )
@@ -1075,8 +1063,7 @@ class WindowClampFloat64Test(parameterized.TestCase):
         field, grid, lon, sl_c, sg_c, centers, method='gather', **kw,
         max_lat_shift=None, max_vertical_shift=None,
     )
-    for out in (out_g, out_m, out_t):
-      np.testing.assert_allclose(out, out_ref, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(out_g, out_ref, rtol=0, atol=1e-11)
 
 
 if __name__ == '__main__':
