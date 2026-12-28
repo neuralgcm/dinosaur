@@ -155,10 +155,12 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       # The last shard has some padding, or nothing else.
       dict(z=1, x=1, y=2, multiple=9),
       dict(z=2, x=1, y=3, multiple=8),
+      # Only longitudes have padding.
+      dict(z=1, x=1, y=4, multiple=4, longitudes=42),
       dict(z=1, x=2, y=2, multiple=3),
   )
-  def test_padding(self, z, x, y, multiple):
-    grid = semi_lagrangian_pallas_test._grid(32, 16)
+  def test_padding(self, z, x, y, multiple, longitudes=32):
+    grid = semi_lagrangian_pallas_test._grid(longitudes, 16)
     padded = _sharded(grid, z, x, y, multiple)
     if z * x * y == 1:
       padded = dataclasses.replace(padded, spmd_mesh=None)
@@ -182,7 +184,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
             levels=16,
             limited=True,
         )
-        return out[..., :32, :16]
+        return out[..., :longitudes, :16]
 
       values, vjp = jax.vjp(function, fields, *queries)
       return values, vjp(jnp.asarray(weights, fields.dtype))
@@ -278,6 +280,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       dict(z=1, y=2, levels=9),
       # Fewer levels than a register has.
       dict(z=1, y=1, levels=5),
+      dict(z=1, y=4, levels=5),
       dict(z=2, y=2, levels=16),
       # Fewer levels per shard than the halo has.
       dict(z=4, y=1, levels=12),

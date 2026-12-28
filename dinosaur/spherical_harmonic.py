@@ -966,25 +966,31 @@ class FastSphericalHarmonics(SphericalHarmonics):
     """Applies an unsharded transform with the levels split over all devices."""
     mesh = self.spmd_mesh
 
-    def constrain(x, *spec):
-      sharding = jax.sharding.NamedSharding(mesh, P(*spec))
-      return jax.lax.with_sharding_constraint(x, sharding)
+    def redistribute(x, source, target):
+      # Pinning both layouts makes XLA exchange data exactly here. With only
+      # `target`, it would also use that layout for the computations before, and
+      # exchange each of their inputs.
+      for spec in (source, target):
+        sharding = jax.sharding.NamedSharding(mesh, spec)
+        x = jax.lax.with_sharding_constraint(x, sharding)
+      return x
 
     x = xs[0]
     if x.ndim == 2 or x.shape[0] == 1:  # Every device transforms the field.
-      surface = (None,) * (x.ndim - 2) + ('x', 'y')
-      xs = [constrain(constrain(x, *surface)) for x in xs]
+      surface = P(*(None,) * (x.ndim - 2), 'x', 'y')
+      xs = [redistribute(x, surface, P()) for x in xs]
       y = transform(*xs, None)
-      return constrain(constrain(y), *surface)
+      return redistribute(y, P(), surface)
 
     levels = x.shape[0]
     axes = ('z', 'x', 'y') if 'z' in mesh.axis_names else ('x', 'y')
     padding = _round_to_multiple(levels, mesh.size) - levels
-    spec = ('z' if 'z' in axes else None, 'x', 'y')
+    split_space = P('z' if 'z' in axes else None, 'x', 'y')
+    split_levels = P(axes, None, None)
     xs = [jnp.pad(x, [(0, padding), (0, 0), (0, 0)]) for x in xs]
-    xs = [constrain(constrain(x, *spec), axes, None, None) for x in xs]
+    xs = [redistribute(x, split_space, split_levels) for x in xs]
     y = transform(*xs, None)
-    y = constrain(constrain(y, axes, None, None), *spec)
+    y = redistribute(y, split_levels, split_space)
     return jax.lax.slice_in_dim(y, 0, levels, axis=0) if padding else y
 
   def inverse_transform(self, x):

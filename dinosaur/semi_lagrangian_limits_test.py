@@ -141,7 +141,9 @@ class SemiLagrangianLimitsTest(absltest.TestCase):
             equation, max_lat_shift=1, max_vertical_shift=None
         )
         self.assertEqual(changed.max_lat_shift, 1)
-        self.assertIsNone(primitive_equations.resolve_max_vertical_shift(changed))
+        self.assertIsNone(
+            primitive_equations.resolve_max_vertical_shift(changed)
+        )
         # 'auto' follows the levels.
         coarse, _, ref_temps, _ = _hybrid_setup(
             hybrid_coordinates.HybridCoordinates.ecmwf137_interpolated(
@@ -210,7 +212,7 @@ class SemiLagrangianLimitsTest(absltest.TestCase):
     moved = np.arange(lon.shape[1]) % 4 == 0
     moved = moved[:, None] & np.ones(lon.shape, bool)
     lat = np.where(moved, lat - 2.5 * row * np.sign(lat), lat)
-    sigma = np.where(moved, np.where(sigma < 0.5, sigma + 2.5 / 8, sigma), sigma)
+    sigma = np.where(moved & (sigma < 0.5), sigma + 2.5 / 8, sigma)
     departure = semi_lagrangian.DeparturePoints(
         semi_lagrangian.lon_lat_to_cartesian(lon, jnp.sin(lat)),
         jnp.asarray(sigma, jnp.float32),

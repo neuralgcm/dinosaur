@@ -25,7 +25,7 @@ cross-pole halos, and an optional quasi-monotone limiter (Bermejo & Staniforth
 All operations use static shapes and a fixed number of iterations, so they
 are reverse-mode differentiable and compatible with `jax.jit`/`jax.vmap`.
 
-This module is the public API. The interpolation itself lives in two
+This module is the public API. The interpolation itself lives in three
 implementation modules: `lagrange_interpolation` (stencils, the window clamp
 and the gather kernels), `semi_lagrangian_matmul` (halo exchanges, memory
 planners and the matmul kernels for TPUs and SPMD meshes) and
@@ -648,8 +648,8 @@ def interpolate_3d(
       one-hot matrix products built inside a fixed window around each
       query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
       'pallas' is a faster TPU kernel for grid-aligned float32 queries with
-      both windows. If chosen explicitly, it raises an error for other inputs. All methods evaluate the same (clamped) queries
-      and agree to rounding.
+      both windows. If chosen explicitly, it raises an error for other inputs.
+      All methods evaluate the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -1014,7 +1014,9 @@ def _interpolate_3d_wind_and_sigma_dot(
   ):
     name = 'interpolate_3d_wind_and_sigma_dot'
     if methods[0] == 'gather':
-      return getattr(lagrange_interpolation, f'{name}_gather')(*args, **limits)
+      return lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather(
+          *args, **limits
+      )
     if None not in limits.values():
       if semi_lagrangian_matmul.mesh_z_shards(grid.spmd_mesh) == 1:
         return _call_windowed(methods, name, *args, **limits)

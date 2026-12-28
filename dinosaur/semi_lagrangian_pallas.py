@@ -2750,7 +2750,8 @@ def _interpolate_shard(
       and x_shards == z_shards == 1
       and level_shift is not None
       and num_rows >= _SHARED_POLAR_ROWS > 0
-      and not pad_lat
+      and grid.nodal_padding == (0, 0)
+      and num_levels >= _SUBLANES
       # Slabs would have other registers than the ones that shards take.
       and len(
           _slabs(sources, num_levels, grid, order, lat_shift, level_shift)
@@ -2834,12 +2835,9 @@ def _interpolate(
   # Fields on the boundaries of the levels have one more level than can be split.
   # Every shard gets it.
   num_levels = lon.shape[0]
-  if z_axis is None:
-    values = [(s.values,) for s in sources]
-  else:
-    values = [
-        (s.values[:, :num_levels], s.values[:, num_levels:]) for s in sources
-    ]
+  values = [
+      (s.values[:, :num_levels], s.values[:, num_levels:]) for s in sources
+  ]
 
   def function(values, queries, constants):
     values = [jnp.concatenate(x, axis=1) for x in values]
@@ -2859,16 +2857,13 @@ def _interpolate(
       function,
       mesh=mesh,
       in_specs=(
-          [(value_spec, P(None, None, 'x', 'y'))[: len(x)] for x in values],
+          [(value_spec, P(None, None, 'x', 'y'))] * len(sources),
           [query_spec] * 3,
           jax.tree.map(lambda _: P(), constants),
       ),
       out_specs=[value_spec] * len(sources),
       axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
-      # The scratch memory of the Pallas interpreter has no axis types. Without
-      # them, JAX still transposes this function correctly since its outputs
-      # are sharded along all axes of the mesh, and so are its inputs except
-      # for the constants, which are not differentiated.
+      # The scratch memory of the Pallas interpreter has no axis types.
       check_vma=False,
   )(values, queries, constants)
 
@@ -2958,10 +2953,13 @@ def interpolate_3d_grid(
 ) -> tuple[jax.Array, jax.Array | None]:
   """As `semi_lagrangian_matmul.interpolate_3d_grid`, with the Pallas kernel.
 
-  Raises `UnsupportedError` on platforms other than TPU, for dtypes other than
-  float32, and for windows that are too large for the grid or the kernel's
-  scratch memory. Values in the padding of the nodal grid
-  are arbitrary.
+  Values in the padding of the nodal grid are arbitrary.
+
+  Raises:
+    UnsupportedError: if the platform is not a TPU, inputs are not float32,
+      queries are not on every level of the fields, levels are not divisible by
+      the shards along 'z', or windows are too large for the grid or the scratch
+      memory.
   """
   num_channels = fields_4d.shape[0]
   limited_start = num_channels if limiter is None else limited_channel_start
@@ -3011,16 +3009,14 @@ def interpolate_2d_grid_levels(
 ) -> jax.Array:
   """As the function of this name in `semi_lagrangian_matmul`.
 
-  Raises `UnsupportedError` like `interpolate_3d_grid`, except that any number of
-  levels is supported.
+  Raises:
+    UnsupportedError: like `interpolate_3d_grid`.
   """
   num_channels = fields.shape[0]
   limited_start = num_channels if limiter is None else 0
   # There is no vertical interpolation and so no vertical nodes.
   source = _Source(fields, jnp.zeros(1, jnp.float32), 'none', limited_start)
-  _check_supported(
-      [source], grid, (lon, sin_lat), order, max_lat_shift, None
-  )
+  _check_supported([source], grid, (lon, sin_lat), order, max_lat_shift, None)
   sigma = jnp.zeros_like(lon)
   (values,) = _interpolate(
       [source], grid, lon, sin_lat, sigma, order, max_lat_shift, None
