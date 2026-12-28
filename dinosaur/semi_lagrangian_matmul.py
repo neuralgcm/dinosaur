@@ -3009,7 +3009,7 @@ def _matmul_3d_local(
       ),
       dot_prec_f32=dot_prec_f32,
       dot_prec_tri=(
-          lax.DotAlgorithmPreset.BF16_BF16_F32_X3
+          lax.Precision.HIGH  # 3 passes, see jax_numpy_utils._TPU_PRECISIONS
           if (plan.is_tpu and dtype == jnp.float32)
           else dot_prec_f32
       ),

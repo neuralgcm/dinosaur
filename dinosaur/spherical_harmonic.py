@@ -579,7 +579,7 @@ def _transform_einsum(
       precision, lhs, rhs, float32_algorithm=FAST_TRANSFORM_DOT_ALGORITHM
   )
   if mesh is None:
-    return jnp.einsum(subscripts, lhs, rhs, precision=precision)
+    return einsum(subscripts, lhs, rhs, precision=precision)
 
   out_ndim = len(
       jax.eval_shape(functools.partial(jnp.einsum, subscripts), lhs, rhs).shape
