@@ -847,15 +847,21 @@ class GridTest(parameterized.TestCase):
       dict(shape=(1, 1, 2), expected=False),
       dict(shape=(2, 1, 4), expected=False),
       dict(shape=(4, 1, 1), expected=False),
+      dict(shape=(1, 1, 4), wavenumbers=255, expected=False),
+      dict(shape=(1, 1, 8), wavenumbers=255, expected=True),
   )
-  def testTransposeLevelsDefault(self, shape, expected):
+  def testTransposeLevelsDefault(self, shape, expected, wavenumbers=127):
     size = math.prod(shape)
     if len(jax.devices()) < size:
       self.skipTest(f'needs {size} devices')
     mesh = jax.sharding.Mesh(
         np.array(jax.devices()[:size]).reshape(shape), ['z', 'x', 'y']
     )
-    grid = spherical_harmonic.Grid.T21(
+    grid = spherical_harmonic.Grid(
+        longitude_wavenumbers=wavenumbers,
+        total_wavenumbers=wavenumbers + 1,
+        longitude_nodes=3 * wavenumbers + 3,
+        latitude_nodes=(3 * wavenumbers + 3) // 2,
         spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
         spmd_mesh=mesh,
     )

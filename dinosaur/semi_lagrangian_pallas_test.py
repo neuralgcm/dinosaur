@@ -254,7 +254,11 @@ class SemiLagrangianPallasTest(parameterized.TestCase):
     state += primitive_equations_states.baroclinic_perturbation_jw(
         coords, physics_specs
     )
-    state.tracers = {'q': 1e-3 * state.temperature_variation}
+    # Without noise, corners tie in the limiter, and methods may choose different
+    # ones for the gradient.
+    noise = np.random.default_rng(0).standard_normal(coords.nodal_shape)
+    noise = coords.horizontal.to_modal(jnp.asarray(noise, jnp.float32))
+    state.tracers = {'q': 1e-3 * (state.temperature_variation + 0.01 * noise)}
     state = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), state)
     dt = float(physics_specs.nondimensionalize(1 * scales.units.hour))
 
