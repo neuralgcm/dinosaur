@@ -18,12 +18,14 @@ import functools
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 from dinosaur import spherical_harmonic
 import jax
 from jax import config
 import jax.numpy as jnp
 import numpy as np
 
+chex.set_n_cpu_devices(8)  # set at top level so it works in pytest
 config.update('jax_enable_x64', True)
 
 
@@ -693,6 +695,37 @@ class GridTest(parameterized.TestCase):
       values = jnp.asarray(rng.normal(size=grid.nodal_shape), jnp.float32)
       self.assertIs(grid.pad_nodal(values), values)
       np.testing.assert_array_equal(grid.zero_nodal_padding(values), values)
+
+  @parameterized.parameters(
+      dict(impl=spherical_harmonic.RealSphericalHarmonics),
+      dict(impl=spherical_harmonic.FastSphericalHarmonics),
+      dict(
+          impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics, fourier_method='fft'
+          )
+      ),
+      dict(
+          impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics,
+              stacked_fourier_transforms=True,
+          )
+      ),
+      dict(impl=spherical_harmonic.FastSphericalHarmonics, sharded=True),
+  )
+  def testToModalWithLongitudinalDerivative(self, impl, sharded=False):
+    mesh = None
+    if sharded:
+      devices = np.array(jax.devices()[:8]).reshape(2, 2, 2)
+      mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=impl, spmd_mesh=mesh
+    )
+    rng = np.random.default_rng(0)
+    # The number of levels is odd to test padding.
+    x, y = jnp.asarray(rng.normal(size=(2, 5) + grid.nodal_shape), jnp.float32)
+    actual = grid.to_modal_with_longitudinal_derivative(x, y)
+    expected = grid.to_modal(x) + grid.d_dlon(grid.to_modal(y))
+    np.testing.assert_allclose(actual, expected, atol=1e-4)
 
   def testFastSphericalHarmonicsNodalShapeMultiple(self):
     x_shards = 2 if len(jax.devices()) >= 2 else 1
