@@ -16,6 +16,7 @@
 
 import functools
 import math
+import re
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -800,6 +801,7 @@ class GridTest(parameterized.TestCase):
       levels=[None, 1, 6, 8],
   )
   def testTransposeLevels(self, mesh_shape, fourier_method, levels):
+    self.enter_context(jax.enable_x64(False))
     size = math.prod(mesh_shape)
     if len(jax.devices()) < size:
       self.skipTest(f'needs {size} devices')
@@ -873,19 +875,22 @@ class GridTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(
         np.array(jax.devices()[:4]).reshape(1, 1, 4), ['z', 'x', 'y']
     )
-    grid = spherical_harmonic.Grid.T21(
-        spherical_harmonics_impl=functools.partial(
-            spherical_harmonic.FastSphericalHarmonics,
-            transform_precision='tensorfloat32',
-            transpose_levels=True,
-        ),
-        spmd_mesh=mesh,
-    )
-    nodal = jnp.ones((8,) + grid.nodal_shape, jnp.float32)
-    round_trip = lambda x: grid.to_nodal(grid.to_modal(x))
-    jaxpr = str(jax.make_jaxpr(round_trip)(nodal))
-    self.assertEqual(jaxpr.count('dot_general['), 4)
-    self.assertEqual(jaxpr.count('precision=BF16_BF16_F32_X3'), 4)
+    precisions = []
+    for transpose_levels, spmd_mesh in [(True, mesh), (False, None)]:
+      grid = spherical_harmonic.Grid.T21(
+          spherical_harmonics_impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics,
+              transform_precision='tensorfloat32',
+              transpose_levels=transpose_levels,
+          ),
+          spmd_mesh=spmd_mesh,
+      )
+      nodal = jnp.ones((8,) + grid.nodal_shape, jnp.float32)
+      round_trip = lambda x: grid.to_nodal(grid.to_modal(x))  # pylint: disable=cell-var-from-loop
+      jaxpr = str(jax.make_jaxpr(round_trip)(nodal))
+      precisions.append(re.findall('precision=.*', jaxpr))
+    self.assertLen(precisions[0], 4)
+    self.assertEqual(*precisions)
 
   @parameterized.product(
       grid_ctor=[
