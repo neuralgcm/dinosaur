@@ -21,7 +21,6 @@ import re
 
 import jax
 from jax import lax
-from jax.experimental import shard_map
 import jax.numpy as jnp
 import numpy as np
 import opt_einsum
@@ -320,11 +319,11 @@ def _dot_cumsum(
 
   @jax.jit
   @functools.partial(
-      shard_map.shard_map,
+      jax.shard_map,
       mesh=mesh,
       in_specs=(spec,),
       out_specs=spec,
-      check_rep=False,
+      check_vma=False,
   )
   def dot_cumsum(x):
     return _parallel_dot_cumsum(
@@ -712,11 +711,11 @@ def sharded_einsum(
   in_specs = (lhs_spec, rhs_spec)
 
   @functools.partial(
-      shard_map.shard_map,
+      jax.shard_map,
       mesh=mesh,
       in_specs=in_specs,
       out_specs=out_spec,
-      check_rep=False,  # https://github.com/google/jax/issues/15894
+      check_vma=False,  # https://github.com/google/jax/issues/15894
   )
   @jax.jit  # https://github.com/google/jax/issues/15723
   def distributed_matmul(lhs, rhs):

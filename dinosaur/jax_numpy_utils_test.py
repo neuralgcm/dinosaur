@@ -198,16 +198,18 @@ class CumsumTest(parameterized.TestCase):
   @parameterized.parameters(0, 1, 2)
   def test_cumsum_keeps_data_in_float32(self, axis):
     x = jnp.ones((3, 4, 5), jnp.float32)
-    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
-      jaxpr = jax.make_jaxpr(
-          lambda x: jax_numpy_utils.cumsum(x, axis=axis, method='dot')
-      )(x)
-    (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
-    dtypes = {v.aval.ndim: v.aval.dtype for v in dot.invars}
-    self.assertEqual(dtypes, {2: jnp.bfloat16, 3: jnp.float32})
-    self.assertEqual(
-        dot.params['precision'], (jax.lax.Precision.HIGHEST,) * 2
-    )
+    cumsum = lambda x: jax_numpy_utils.cumsum(x, axis=axis, method='dot')
+    gradient = lambda x: jax.linear_transpose(cumsum, x)(x)
+    for name, fn in [('value', cumsum), ('gradient', gradient)]:
+      with self.subTest(name):
+        with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+          jaxpr = jax.make_jaxpr(fn)(x)
+        (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
+        dtypes = {v.aval.ndim: v.aval.dtype for v in dot.invars}
+        self.assertEqual(dtypes, {2: jnp.bfloat16, 3: jnp.float32})
+        self.assertEqual(
+            dot.params['precision'], (jax.lax.Precision.HIGHEST,) * 2
+        )
 
   def test_shmap(self):
     x = np.random.RandomState(0).randn(16)
