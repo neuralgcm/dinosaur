@@ -26,7 +26,12 @@ import jax.numpy as jnp
 import numpy as np
 
 
-jax.config.update('jax_enable_x64', True)
+def setUpModule():
+  jax.config.update('jax_enable_x64', True)
+
+
+def tearDownModule():
+  jax.config.update('jax_enable_x64', False)
 
 
 def assert_allclose(x, y, rtol=1e-7, atol=0, err_msg=''):

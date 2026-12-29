@@ -16,9 +16,8 @@
 The tests pin `PrimitiveEquationsHybrid` to the vertical discretization of
 Simmons & Burridge (1981): an independent transcription of their tendencies
 and the discrete total energy they conserve. Both checks compare small
-residuals of large terms, so they need double precision. JAX handles the x64
-flag reliably only when set once at import time, so these tests live in
-their own module (see `semi_lagrangian_x64_test.py`).
+residuals of large terms, so they need double precision. These tests live in
+their own module, which enables x64 for all of them in `setUpModule`.
 """
 
 from absl.testing import absltest
@@ -36,7 +35,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-jax.config.update('jax_enable_x64', True)
+
+def setUpModule():
+  jax.config.update('jax_enable_x64', True)
+
+
+def tearDownModule():
+  jax.config.update('jax_enable_x64', False)
+
 
 FIELDS = (
     'vorticity',

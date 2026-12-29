@@ -20,11 +20,16 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from dinosaur import spherical_harmonic
 import jax
-from jax import config
 import jax.numpy as jnp
 import numpy as np
 
-config.update('jax_enable_x64', True)
+
+def setUpModule():
+  jax.config.update('jax_enable_x64', True)
+
+
+def tearDownModule():
+  jax.config.update('jax_enable_x64', False)
 
 
 def _function_0(lat, lon):
@@ -150,6 +155,11 @@ class SphericalHarmonicTest(parameterized.TestCase):
 
 
 class GridTest(parameterized.TestCase):
+
+  def skip_float64_fft_on_tpu(self, grid):
+    method = getattr(grid.spherical_harmonics, 'resolved_fourier_method', None)
+    if method == 'fft' and jax.default_backend() == 'tpu':
+      self.skipTest('XLA:TPU has no float64 FFTs')
 
   @parameterized.product(
       wavenumbers=(32, 137),
@@ -301,6 +311,7 @@ class GridTest(parameterized.TestCase):
   )
   def testFourierMethodsAgree(self, wavenumbers, latitude_spacing):
     """FFT and matmul Fourier transforms produce identical results."""
+    self.enter_context(jax.enable_x64(False))
     grids = {
         method: spherical_harmonic.Grid.with_wavenumbers(
             wavenumbers,
@@ -373,6 +384,7 @@ class GridTest(parameterized.TestCase):
         latitude_spacing=latitude_spacing,
         spherical_harmonics_impl=impl,
     )
+    self.skip_float64_fft_on_tpu(grid)
     lon, sin_lat = grid.nodal_mesh
     lat = np.arcsin(sin_lat)
     fx = test_function(lat, lon)
@@ -858,6 +870,7 @@ class GridTest(parameterized.TestCase):
         spherical_harmonics_impl=impl,
         transform_method='least_squares',
     )
+    self.skip_float64_fft_on_tpu(ls_grid)
     modal = ls_grid.clip_wavenumbers(random_modal_state(ls_grid, seed=0))
     # Also place unit amplitude in a high-degree zonal mode where quadrature
     # fails badly on linear equiangular grids.
