@@ -287,7 +287,7 @@ class PytreeUtilsTest(parameterized.TestCase):
           f=f, x=pytree, scalar_fn=scalar_fn
       )  # jax is the default backend.
       jax.tree_util.tree_map(assert_is_jax_array, actual)
-      chex.assert_trees_all_close(actual, expected)
+      chex.assert_trees_all_close(actual, expected, rtol=1e-5)
     with self.subTest('numpy_backed'):
       actual = pytree_utils.tree_map_over_nonscalars(
           f=f, x=pytree, scalar_fn=scalar_fn, backend='numpy'

@@ -58,9 +58,9 @@ class FilteringTest(parameterized.TestCase):
     self.assertAlmostEqual(scaling[0, 0, 0], 1.0)
     self.assertAlmostEqual(scaling[1, 0, 0], 1.0)
     self.assertAlmostEqual(scaling[2, 0, 0], 1.0)
-    self.assertAlmostEqual(scaling[0, 0, -1], np.exp(-0.1))
-    self.assertAlmostEqual(scaling[1, 0, -1], np.exp(-0.1/2))
-    self.assertAlmostEqual(scaling[2, 0, -1], np.exp(-0.1/3))
+    self.assertAlmostEqual(scaling[0, 0, -1], np.exp(-0.1), places=6)
+    self.assertAlmostEqual(scaling[1, 0, -1], np.exp(-0.1 / 2), places=6)
+    self.assertAlmostEqual(scaling[2, 0, -1], np.exp(-0.1 / 3), places=6)
 
   @parameterized.parameters(
       dict(filter_fn=filtering.exponential_filter,

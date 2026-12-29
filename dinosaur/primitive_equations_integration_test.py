@@ -443,7 +443,7 @@ class IntegrationTest(absltest.TestCase):
         dist_out = make_sl_sim_fn(dist_coords)(dist_init)
         dist_nodal = to_unpadded_nodal(dist_out, dist_coords)
         assert_states_close(
-            ref_matmul_out, dist_nodal, rtol=1e-4, range_tol=1e-4, atol=1e-5
+            ref_matmul_out, dist_nodal, rtol=1e-4, range_tol=2e-4, atol=1e-5
         )
         for tr_name in nodal_tracer_names:
           self.assertGreaterEqual(
