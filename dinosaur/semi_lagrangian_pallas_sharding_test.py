@@ -38,7 +38,6 @@ import numpy as np
 
 try:
   from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
-  from dinosaur import semi_lagrangian_pallas_test  # pylint: disable=g-import-not-at-top
 except ImportError as e:  # JAX is too old.
   raise absltest.unittest.SkipTest(str(e))
 
@@ -48,6 +47,75 @@ try:
   chex.set_n_cpu_devices(_NUM_DEVICES)  # at top level for standalone pytest
 except RuntimeError:
   pass  # The backend was initialized before; `_sharded` checks the devices.
+
+
+# These helpers are the same as in `semi_lagrangian_pallas_test.py`, since
+# importing one test from another doesn't work with some build systems.
+
+
+def _grid(longitude_nodes, latitude_nodes):
+  return spherical_harmonic.Grid(
+      longitude_nodes=longitude_nodes,
+      latitude_nodes=latitude_nodes,
+      longitude_wavenumbers=11,
+      total_wavenumbers=12,
+  )
+
+
+def _nodes(levels):
+  boundaries = np.linspace(0, 1, levels + 1) ** 1.2
+  return (boundaries[1:] + boundaries[:-1]) / 2, boundaries
+
+
+def _setup(grid, levels, channels, *, cells=1.0, seed=0):
+  """Random fields, and departure points of a smooth flow plus noise.
+
+  Points are displaced by up to `cells` rows, whatever the direction.
+  """
+  rng = np.random.default_rng(seed)
+  centers, _ = _nodes(levels)
+  n_lon, n_lat = grid.nodal_shape
+  lon, sin_lat = np.meshgrid(*grid.nodal_axes, indexing='ij')
+  lat = np.arcsin(sin_lat)
+  shape = (levels, n_lon, n_lat)
+
+  def noise(scale):
+    return scale * rng.uniform(-1, 1, shape)
+
+  row = np.pi / n_lat
+  arrival = np.stack(
+      [np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)]
+  )
+  east = np.stack([-np.sin(lon), np.cos(lon), 0 * lon])
+  north = np.stack(
+      [-np.sin(lat) * np.cos(lon), -np.sin(lat) * np.sin(lon), np.cos(lat)]
+  )
+  distance = np.tan(row * cells * (0.7 * np.sin(2 * lon + lat) + noise(0.3)))
+  direction = lon - lat + noise(0.5)
+  u = distance * np.cos(direction)
+  v = distance * np.sin(direction)
+  point = (
+      arrival[:, np.newaxis]
+      + east[:, np.newaxis] * u
+      + north[:, np.newaxis] * v
+  )
+  point /= np.linalg.norm(point, axis=0)
+  k = np.arange(levels)[:, np.newaxis, np.newaxis]
+  level = np.clip(k + cells * np.sin(lon + 2 * lat) + noise(0.5), 0, levels - 1)
+  sigma = np.interp(level, np.arange(levels), centers)
+  fields = 250 + 30 * rng.standard_normal((channels,) + shape)
+  queries = (np.arctan2(point[1], point[0]), point[2], sigma)
+  to_jax = lambda x: jnp.asarray(x, jnp.float32)
+  return to_jax(fields), jax.tree.map(to_jax, queries), centers
+
+
+def _set_up_kernel(test):
+  """Makes `test` run the kernel, off TPU in the Pallas interpreter."""
+  test.enter_context(
+      mock.patch.object(semi_lagrangian_pallas, '_INTERPRET', True)
+  )
+  # Other test modules enable float64 for the whole process when imported.
+  test.enter_context(jax.enable_x64(False))
 
 
 def _sharded(grid, z, x, y, nodal_shape_multiple=1):
@@ -68,7 +136,7 @@ def _sharded(grid, z, x, y, nodal_shape_multiple=1):
 def _interpolate(
     fields, grid, lon, sin_lat, sigma, *, levels, order='cubic', limited=False
 ):
-  nodes, _ = semi_lagrangian_pallas_test._nodes(levels)
+  nodes, _ = _nodes(levels)
   return semi_lagrangian.interpolate_3d(
       fields,
       grid,
@@ -88,7 +156,7 @@ def _interpolate(
 
 def _values_and_gradients(grid, levels):
   """Cubic interpolation, and its cotangents."""
-  fields, queries, _ = semi_lagrangian_pallas_test._setup(
+  fields, queries, _ = _setup(
       grid, levels, 1, cells=2.5
   )
   weights = np.random.default_rng(2).standard_normal(fields.shape)
@@ -110,14 +178,14 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    semi_lagrangian_pallas_test.set_up_kernel(self)
+    _set_up_kernel(self)
 
   def _assert_close(self, actual, expected, rtol=1e-5):
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
       np.testing.assert_allclose(a, b, atol=rtol * np.abs(b).max())
 
   def test_values_and_gradients(self):
-    grid = semi_lagrangian_pallas_test._grid(32, 16)
+    grid = _grid(32, 16)
     expected = _values_and_gradients(grid, 16)
     for z, x, y in ((1, 1, 2), (1, 1, 4), (2, 1, 1), (1, 2, 1)):
       with self.subTest(f'{z=}, {x=}, {y=}'):
@@ -144,7 +212,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
         axis_names=['batch', 'z', 'x', 'y'],
     )
     members = [
-        semi_lagrangian_pallas_test._setup(grid, levels, 1, seed=seed)
+        _setup(grid, levels, 1, seed=seed)
         for seed in range(2)
     ]
     args = [
@@ -191,8 +259,8 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       dict(z=4, x=1, y=1, levels=12),
   )
   def test_values(self, z, x, y, levels=16, order='linear', limited=False):
-    grid = semi_lagrangian_pallas_test._grid(32, 16)
-    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+    grid = _grid(32, 16)
+    fields, queries, _ = _setup(
         grid, levels, 1, cells=2.5
     )
 
@@ -219,13 +287,13 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       dict(z=1, x=2, y=2, multiple=3),
   )
   def test_padding(self, z, x, y, multiple, longitudes=32):
-    grid = semi_lagrangian_pallas_test._grid(longitudes, 16)
+    grid = _grid(longitudes, 16)
     padded = _sharded(grid, z, x, y, multiple)
     if z * x * y == 1:
       padded = dataclasses.replace(padded, spmd_mesh=None)
     padding = padded.nodal_padding
     self.assertGreater(max(padding), 0)
-    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+    fields, queries, _ = _setup(
         grid, 16, 1, cells=2.5
     )
     weights = np.random.default_rng(2).standard_normal(fields.shape)
@@ -255,7 +323,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
     )
 
   def test_shared_polar_rows(self):
-    grid = _sharded(semi_lagrangian_pallas_test._grid(32, 16), 1, 1, 4)
+    grid = _sharded(_grid(32, 16), 1, 1, 4)
     shared = _values_and_gradients(grid, 16)
     with mock.patch.object(semi_lagrangian_pallas, '_SHARED_POLAR_ROWS', 0):
       with mock.patch.object(
@@ -267,8 +335,8 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
 
   @parameterized.parameters((16, True), (24, False))
   def test_shares_polar_rows_of_one_slab(self, levels, expected):
-    grid = _sharded(semi_lagrangian_pallas_test._grid(32, 16), 1, 1, 4)
-    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+    grid = _sharded(_grid(32, 16), 1, 1, 4)
+    fields, queries, _ = _setup(
         grid, levels, 1, cells=1.5
     )
     share = semi_lagrangian_pallas._interpolate_sharing_poles
@@ -311,8 +379,8 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       dict(z=2, x=2, y=2, levels=1), dict(z=2, x=1, y=4, levels=4)
   )
   def test_two_dimensional(self, z, x, y, levels):
-    grid = semi_lagrangian_pallas_test._grid(32, 16)
-    fields, (lon, sin_lat, _), _ = semi_lagrangian_pallas_test._setup(
+    grid = _grid(32, 16)
+    fields, (lon, sin_lat, _), _ = _setup(
         grid, 8, 1, cells=2.5
     )
     inputs = (fields[:, :levels], lon[:levels], sin_lat[:levels])
@@ -345,8 +413,8 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       dict(z=4, y=1, levels=12),
   )
   def test_midpoint_winds(self, z, y, levels):
-    grid = semi_lagrangian_pallas_test._grid(32, 16)
-    fields, queries, _ = semi_lagrangian_pallas_test._setup(
+    grid = _grid(32, 16)
+    fields, queries, _ = _setup(
         grid, levels, 3, cells=1.5
     )
     sigma_dot = jnp.concatenate([fields[0], fields[1, :1]]) / 30
@@ -357,7 +425,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
             *args[:2],
             grid,
             *args[2:],
-            *semi_lagrangian_pallas_test._nodes(levels),
+            *_nodes(levels),
             method='pallas',
             max_lat_shift=1,
             max_vertical_shift=1,
