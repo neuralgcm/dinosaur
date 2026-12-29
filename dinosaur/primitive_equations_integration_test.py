@@ -420,9 +420,11 @@ class IntegrationTest(absltest.TestCase):
     ref_matmul_out = to_unpadded_nodal(
         make_sl_sim_fn(coords, method='matmul')(init_state)
     )
+    # The limiter has different bounds on the two sides of a cell boundary, so
+    # rounding can change a point next to one by more than itself.
     with self.subTest('gather vs matmul unsharded'):
       assert_states_close(
-          ref_gather_out, ref_matmul_out, rtol=2e-4, range_tol=2e-4, atol=1e-5
+          ref_gather_out, ref_matmul_out, rtol=2e-4, range_tol=1e-3, atol=1e-5
       )
 
     mesh_shapes = [
@@ -443,7 +445,7 @@ class IntegrationTest(absltest.TestCase):
         dist_out = make_sl_sim_fn(dist_coords)(dist_init)
         dist_nodal = to_unpadded_nodal(dist_out, dist_coords)
         assert_states_close(
-            ref_matmul_out, dist_nodal, rtol=1e-4, range_tol=2e-4, atol=1e-5
+            ref_matmul_out, dist_nodal, rtol=1e-4, range_tol=1e-3, atol=1e-5
         )
         for tr_name in nodal_tracer_names:
           self.assertGreaterEqual(
