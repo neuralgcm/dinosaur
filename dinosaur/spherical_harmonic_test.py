@@ -45,6 +45,7 @@ def random_modal_state(grid, seed=0):
   array *= grid.mask / (l + 1) ** 2
   return array
 
+
 chex.set_n_cpu_devices(8)  # set at top level so it works in pytest
 
 
