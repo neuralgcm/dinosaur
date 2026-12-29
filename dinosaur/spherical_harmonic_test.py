@@ -25,7 +25,6 @@ from jax import config
 import jax.numpy as jnp
 import numpy as np
 
-chex.set_n_cpu_devices(8)  # set at top level so it works in pytest
 config.update('jax_enable_x64', True)
 
 
@@ -45,6 +44,8 @@ def random_modal_state(grid, seed=0):
     array = array + 1j * rs.normal(size=grid.mask.shape)
   array *= grid.mask / (l + 1) ** 2
   return array
+
+chex.set_n_cpu_devices(8)  # set at top level so it works in pytest
 
 
 class SphericalHarmonicTest(parameterized.TestCase):
