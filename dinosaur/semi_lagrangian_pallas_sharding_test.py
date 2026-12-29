@@ -176,6 +176,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
     _set_up_kernel(self)
+    jax.clear_caches()  # Traces depend on the attributes that tests patch.
 
   def _assert_close(self, actual, expected, rtol=1e-5):
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
@@ -322,6 +323,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
       with mock.patch.object(
           semi_lagrangian_pallas, '_interpolate_sharing_poles'
       ) as sharing:
+        jax.clear_caches()
         expected = _values_and_gradients(grid, 16)
     sharing.assert_not_called()
     self._assert_close(shared, expected, rtol=5e-5)
