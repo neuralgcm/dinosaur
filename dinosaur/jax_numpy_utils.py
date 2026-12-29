@@ -278,10 +278,8 @@ def _single_device_dot_cumsum(
   j = jnp.arange(size)[jnp.newaxis, :]
   op = jnp.greater_equal if reverse else jnp.less_equal
   dtype = jnp.result_type(x)
-  if dtype == jnp.float32 and jax.default_backend() == 'tpu':
-    # Zeros and ones are exact in bfloat16, which needs fewer passes.
-    dtype = jnp.bfloat16
-  w = op(i, j).astype(dtype)
+  # Zeros and ones are exact in bfloat16, which needs fewer passes on TPU.
+  w = op(i, j).astype(jnp.bfloat16 if dtype == jnp.float32 else dtype)
   out_axes = list(range(x.ndim))
   out_axes[axis] = x.ndim
   return precise_einsum(
