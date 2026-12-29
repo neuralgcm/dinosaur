@@ -160,7 +160,7 @@ def interpolate_2d(
     del constants, level_bounds  # not used
     (fields,) = fields
 
-    buffer = lagrange_interpolation._source_buffer(fields, grid)  # pylint: disable=protected-access
+    buffer = lagrange_interpolation.source_buffer(fields, grid)
 
     def one_level(values, lon, sin_lat):
       return lagrange_interpolation.interpolate_2d_gather(

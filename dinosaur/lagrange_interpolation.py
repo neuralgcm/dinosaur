@@ -389,7 +389,7 @@ class SourceBuffer(NamedTuple):
   level: jax.Array | None = None
 
 
-def _source_buffer(
+def source_buffer(
     fields: Array | SourceBuffer, grid: spherical_harmonic.Grid
 ) -> SourceBuffer:
   if isinstance(fields, SourceBuffer):
@@ -728,7 +728,7 @@ def interpolate_2d_gather(
 
   `lat_bounds` optionally clamps the queries (see `lat_clamp_bounds`).
   """
-  extended, first_row, _ = _source_buffer(fields, grid)
+  extended, first_row, _ = source_buffer(fields, grid)
   stencil = _stacked_horizontal_stencil(
       grid, lon, sin_lat, order, lat_bounds=lat_bounds
   )
@@ -1499,7 +1499,7 @@ def interpolate_3d_gather(
   the trilinear values of the channels from `trilinear_channel_start` on
   (None if `trilinear_channel_start` is None).
   """
-  extended, first_row, first_level = _source_buffer(fields_4d, grid)
+  extended, first_row, first_level = source_buffer(fields_4d, grid)
   c_total, num_levels, _, rows = extended.shape
   has_lim = limiter is not None and max(0, limited_channel_start) < c_total
   if has_lim and limiter != 'quasi_monotone':
@@ -1648,8 +1648,8 @@ def interpolate_3d_wind_and_sigma_dot_gather(
   )
   lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
   lat_w = h_stencil.lat_weights
-  wind_ext, first_row, first_center = _source_buffer(wind, grid)
-  sd_ext, _, first_boundary = _source_buffer(sigma_dot, grid)
+  wind_ext, first_row, first_center = source_buffer(wind, grid)
+  sd_ext, _, first_boundary = source_buffer(sigma_dot, grid)
   lat_idx = _relative_to(h_stencil.lat_indices, first_row)
   ext_size = wind_ext.shape[-1]
   lvl_c_idx, lvl_c_w, _, _, _ = vertical_stencil(
