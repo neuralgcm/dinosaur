@@ -24,7 +24,6 @@ switching modes per-test inside `semi_lagrangian_test.py`.
 """
 
 import functools
-from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -411,10 +410,13 @@ class TransportTest(parameterized.TestCase):
     v = jnp.broadcast_to(v2, (layers,) + grid.nodal_shape)
     sigma_dot = jnp.zeros((layers + 1,) + grid.nodal_shape)
     dt = 0.1
+    max_lat_shift = 6  # The flow crosses about 4 latitude cells per step.
     departure = semi_lagrangian.departure_points_3d(
-        u, v, sigma_dot, coords, dt=dt
+        u, v, sigma_dot, coords, dt=dt, max_lat_shift=max_lat_shift
     )
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', max_lat_shift=max_lat_shift
+    )
     u_rot, v_rot = semi_lagrangian.transport_wind(
         u, v, departure, coords.vertical, interpolator, rotate=True
     )
@@ -1054,17 +1056,6 @@ class WindowClampFloat64Test(parameterized.TestCase):
         field, grid, lon, sin_lat, sigma, centers, method='gather',
         **kw, **windows,
     )
-    out_m = semi_lagrangian.interpolate_3d(
-        field, grid, lon, sin_lat, sigma, centers, method='matmul',
-        **kw, **windows,
-    )
-    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
-      jax.clear_caches()
-      out_t = semi_lagrangian.interpolate_3d(
-          field, grid, lon, sin_lat, sigma, centers, method='matmul',
-          **kw, **windows,
-      )
-    jax.clear_caches()
     sl_c, sg_c = _reference_clamp(
         grid, centers, sin_lat, sigma, order, shift
     )
@@ -1072,8 +1063,7 @@ class WindowClampFloat64Test(parameterized.TestCase):
         field, grid, lon, sl_c, sg_c, centers, method='gather', **kw,
         max_lat_shift=None, max_vertical_shift=None,
     )
-    for out in (out_g, out_m, out_t):
-      np.testing.assert_allclose(out, out_ref, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(out_g, out_ref, rtol=0, atol=1e-11)
 
 
 if __name__ == '__main__':

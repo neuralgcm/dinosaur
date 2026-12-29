@@ -17,18 +17,18 @@
 This module provides the building blocks for semi-Lagrangian advection on
 full Gaussian grids: spherical geometry helpers (Cartesian coordinates,
 tangent bases, and parallel transport of tangent vectors), a fixed-iteration
-departure-point solver, and linear/cubic Lagrange interpolation (both
-gather-based and TPU/SPMD-friendly MXU matmul-based) with longitude wrapping,
-cross-pole halos, and an optional quasi-monotone limiter (Bermejo & Staniforth
-1992).
+departure-point solver, and linear/cubic Lagrange interpolation with longitude
+wrapping, cross-pole halos, and an optional quasi-monotone limiter (Bermejo &
+Staniforth 1992).
 
 All operations use static shapes and a fixed number of iterations, so they
 are reverse-mode differentiable and compatible with `jax.jit`/`jax.vmap`.
 
-This module is the public API. The interpolation itself lives in two
+This module is the public API. The interpolation itself lives in four
 implementation modules: `lagrange_interpolation` (stencils, the window clamp
-and the gather kernels) and `semi_lagrangian_matmul` (halo exchanges, memory
-planners and the matmul kernels for TPUs and SPMD meshes).
+and the gather kernels), `semi_lagrangian_gather` (`method='gather'`),
+`semi_lagrangian_pallas` (`method='pallas'`, a kernel for TPUs) and
+`semi_lagrangian_sharding` (halo exchanges between devices, for both).
 
 Conventions:
 
@@ -62,24 +62,29 @@ from typing import Literal, NamedTuple
 
 from dinosaur import coordinate_systems
 from dinosaur import lagrange_interpolation
-from dinosaur import semi_lagrangian_matmul
+from dinosaur import semi_lagrangian_gather
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
-from jax import lax
 import jax.numpy as jnp
 import numpy as np
 import tree_math
 
 Array = typing.Array
-InterpolationMethod = Literal['gather', 'matmul']
+InterpolationMethod = Literal['gather', 'pallas']
 
-# Default limit, in grid cells, on the displacement of a departure point from
-# its arrival point in latitude and in the vertical (`max_lat_shift` and
-# `max_vertical_shift`; see `interpolate_3d`).
-DEFAULT_MAX_SHIFT = 6
-_INTERPOLATION_METHODS = ('gather', 'matmul')
+# Default limits, in grid cells, on the displacement of a departure point from
+# its arrival point in latitude and in the vertical (see `interpolate_3d`).
+# There is no limit in longitude, where cells get small: next to the poles,
+# displacements reach 40. Primitive equations choose the vertical limit by the
+# number of levels (see `default_max_vertical_shift`), which gives 6 of 32.
+DEFAULT_MAX_LAT_SHIFT = 2
+DEFAULT_MAX_VERTICAL_SHIFT = 6
+_INTERPOLATION_METHODS = ('gather', 'pallas')
+
+# Displacement in σ of the default vertical limit: 10 Pa/s for 30 minutes.
+_MAX_SIGMA_DISPLACEMENT = 0.18
 
 
 #  =============================================================================
@@ -223,8 +228,35 @@ def validate_window_shift(name: str, max_shift: int | None) -> None:
     )
 
 
+def default_max_vertical_shift(
+    centers: np.ndarray, displacement: float = _MAX_SIGMA_DISPLACEMENT
+) -> int:
+  """Number of levels that a displacement in σ crosses at most.
+
+  Vertical velocities vanish at the top and bottom of the atmosphere, so the
+  displacement applies between σ = 0.3 and 0.9 and decreases linearly outside.
+
+  Args:
+    centers: increasing σ coordinates of the layer centers.
+    displacement: largest displacement in σ.
+
+  Returns:
+    The limit in levels, at least one.
+  """
+  centers = np.asarray(centers, dtype=np.float64)
+  profile = np.minimum(1, np.minimum(centers / 0.3, (1 - centers) / 0.1))
+  reach = displacement * np.maximum(profile, 0)
+  levels = np.arange(centers.size)
+  result = 1
+  for sigma in (centers - reach, centers + reach):
+    cell = np.searchsorted(centers, sigma, side='right') - 1
+    cell = np.clip(cell, 0, centers.size - 2)
+    result = max(result, int(np.abs(cell - levels).max()))
+  return result
+
+
 def validate_interpolation_method(method: str | None) -> None:
-  """Raises unless `method` is None, 'gather' or 'matmul'."""
+  """Raises unless `method` is None or a known interpolation method."""
   if method is not None and method not in _INTERPOLATION_METHODS:
     raise ValueError(
         f'unknown interpolation {method=}; valid values are None (auto) or '
@@ -232,18 +264,18 @@ def validate_interpolation_method(method: str | None) -> None:
     )
 
 
-def _resolve_interpolation_method(
-    method: str | None, grid: spherical_harmonic.Grid
-) -> str:
-  """Resolves `method=None` lazily at trace time (never at init/import time)."""
+def _implementation(method: str | None, grid: spherical_harmonic.Grid):
+  """Returns the module that implements `method`, or the default for `grid`."""
   validate_interpolation_method(method)
-  if method is not None:
-    return method
-  if semi_lagrangian_matmul.spatial_mesh(
-      grid
-  ) is not None or lagrange_interpolation.targets_tpu(grid):
-    return 'matmul'
-  return 'gather'
+  if method is None:
+    is_tpu = lagrange_interpolation.targets_tpu(grid)
+    method = 'pallas' if is_tpu else 'gather'
+  if method == 'gather':
+    return semi_lagrangian_gather
+  # Imported on use: Pallas is an experimental part of JAX.
+  from dinosaur import semi_lagrangian_pallas  # pylint: disable=g-import-not-at-top
+
+  return semi_lagrangian_pallas
 
 
 def _interpolate_2d_multi(
@@ -255,12 +287,11 @@ def _interpolate_2d_multi(
     order: str = 'cubic',
     limiter: str | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates [C, nx, ny] or [C, levels, nx, ny] at shared points."""
   lagrange_interpolation.validate_limiter(limiter)
   validate_window_shift('max_lat_shift', max_lat_shift)
-  resolved = _resolve_interpolation_method(method, grid)
   fields = jnp.asarray(fields)
   lon = jnp.asarray(lon)
   sin_lat = jnp.asarray(sin_lat)
@@ -269,110 +300,35 @@ def _interpolate_2d_multi(
         f'expected field with trailing shape {grid.nodal_shape}; got'
         f' {fields.shape}'
     )
-
-  if fields.ndim == 3:
-    # [C, nx, ny] with lon [*points]
-    if resolved == 'gather':
-      return lagrange_interpolation.interpolate_2d_gather(
-          fields,
-          grid,
-          lon,
-          sin_lat,
-          order=order,
-          limiter=limiter,
-          max_lat_shift=max_lat_shift,
-      )
-    if lon.shape == grid.nodal_shape and max_lat_shift is not None:
-      return semi_lagrangian_matmul.interpolate_2d_grid(
-          fields,
-          grid,
-          lon,
-          sin_lat,
-          order=order,
-          limiter=limiter,
-          max_lat_shift=max_lat_shift,
-      )
-    return semi_lagrangian_matmul.interpolate_2d_points(
-        fields, grid, lon, sin_lat, order=order, limiter=limiter
+  if fields.ndim not in (3, 4):
+    raise ValueError(f'expected 3-D or 4-D fields; got {fields.shape=}')
+  if fields.ndim == 4 and lon.shape[0] != fields.shape[1]:
+    raise ValueError(
+        'batched interpolation requires points with a leading levels axis '
+        f'matching the field: {fields.shape=}, {lon.shape=}'
     )
-
-  if fields.ndim == 4:
-    # [C, levels, nx, ny] with lon [levels, *points]
-    levels = fields.shape[1]
-    if lon.shape[0] != levels:
-      raise ValueError(
-          'batched interpolation requires points with a leading levels axis '
-          f'matching the field: {fields.shape=}, {lon.shape=}'
-      )
-    if levels == 1:
-      out = _interpolate_2d_multi(
-          fields[:, 0],
-          grid,
-          lon[0],
-          sin_lat[0],
-          order=order,
-          limiter=limiter,
-          method=resolved,
-          max_lat_shift=max_lat_shift,
-      )
-      return out[:, jnp.newaxis, ...]
-
-    if (
-        resolved == 'matmul'
-        and lon.shape == (levels, *grid.nodal_shape)
-        and max_lat_shift is not None
-    ):
-      return semi_lagrangian_matmul.interpolate_2d_grid_levels(
-          fields,
-          grid,
-          lon,
-          sin_lat,
-          order=order,
-          limiter=limiter,
-          max_lat_shift=max_lat_shift,
-      )
-
-    if resolved == 'matmul':
-      _, out_by_l = lax.scan(
-          lambda _, inp: (
-              None,
-              _interpolate_2d_multi(
-                  inp[0],
-                  grid,
-                  inp[1],
-                  inp[2],
-                  order=order,
-                  limiter=limiter,
-                  method=resolved,
-                  max_lat_shift=max_lat_shift,
-              ),
-          ),
-          None,
-          (jnp.swapaxes(fields, 0, 1), lon, sin_lat),
-      )
-      return jnp.swapaxes(out_by_l, 0, 1)
-
-    return jax.vmap(
-        lambda f_l, lon_l, sl_l: _interpolate_2d_multi(
-            f_l,
-            grid,
-            lon_l,
-            sl_l,
-            order=order,
-            limiter=limiter,
-            method=resolved,
-            max_lat_shift=max_lat_shift,
-        ),
-        in_axes=(1, 0, 0),
-        out_axes=1,
-    )(fields, lon, sin_lat)
-
-  raise ValueError(f'expected 3-D or 4-D fields; got {fields.shape=}')
+  has_levels = fields.ndim == 4
+  if not has_levels:
+    fields = fields[:, jnp.newaxis]
+    lon, sin_lat = lon[jnp.newaxis], sin_lat[jnp.newaxis]
+  out = _implementation(method, grid).interpolate_2d(
+      fields,
+      grid,
+      lon,
+      sin_lat,
+      order=order,
+      limiter=limiter,
+      max_lat_shift=max_lat_shift,
+  )
+  return out if has_levels else out[:, 0]
 
 
 @dataclasses.dataclass(frozen=True)
 class GridInterpolator:
-  """Interpolates nodal fields on the sphere at arbitrary points.
+  """Interpolates nodal fields on the sphere.
+
+  The points can be arbitrary, except with the 'pallas' method, the default on
+  TPU, which needs one point for each node of the grid.
 
   Interpolation is a tensor-product Lagrange rule: uniform in longitude
   (with periodic wrapping) and on the actual Gaussian node latitudes (with
@@ -387,22 +343,16 @@ class GridInterpolator:
       interpolated values are clipped to the range of the 2✕2 bracketing
       cell corners, which prevents new extrema (and preserves positivity)
       at the cost of formal accuracy at extrema.
-    method: 'gather' (1-D gather + fused contraction, fastest on single GPU),
-      'matmul' (MXU matrix multiplication without unstructured
-      gather/scatter, designed for TPU and SPMD sharding; windowed, see
-      `max_lat_shift`), or None (auto-selects 'matmul' on TPU or when
-      `grid.spmd_mesh` shards a spatial axis, and 'gather' otherwise). Both
-      give the same result to rounding.
+    method: 'gather', 'pallas' or None, as in `interpolate_3d`.
     max_lat_shift: limit, in latitude cells, on the displacement of
       grid-aligned queries (`lon.shape == grid.nodal_shape`, or with a
       leading levels axis), whose point `[..., i, j]` is taken to be the
       departure point of a trajectory arriving at latitude row `j`: its
       latitude is clamped to the window of `max(1, max_lat_shift)` cells
       around the arrival row, by both methods (see `interpolate_3d` for the
-      exact bounds). For 'matmul' this is also the half-width of the window
-      in which each stencil is built. None disables the clamp and the
-      window, as does any other query layout; pass None to interpolate at
-      arbitrary points that happen to be laid out like the grid.
+      exact bounds). None disables the clamp, as does any other query layout,
+      both of which need 'gather'; pass None to interpolate at arbitrary points
+      that happen to be laid out like the grid.
   """
 
   grid: spherical_harmonic.Grid
@@ -412,7 +362,7 @@ class GridInterpolator:
       default=None, kw_only=True
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=DEFAULT_MAX_SHIFT, kw_only=True
+      default=DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
 
   def __post_init__(self):
@@ -469,7 +419,7 @@ def _interpolate_horizontal_dispatched(
     order: str,
     limiter: str | None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> jnp.ndarray:
   return _interpolate_2d_multi(
       field[jnp.newaxis, ...],
@@ -481,6 +431,17 @@ def _interpolate_horizontal_dispatched(
       method=method,
       max_lat_shift=max_lat_shift,
   )[0]
+
+
+def _check_field_shape(
+    field: jax.Array, grid: spherical_harmonic.Grid, sigma_nodes: Array
+) -> None:
+  expected = (len(sigma_nodes), *grid.nodal_shape)
+  if field.shape[-3:] != expected:
+    raise ValueError(
+        f'expected fields of shape [..., {", ".join(map(str, expected))}]; got '
+        f'{field.shape}'
+    )
 
 
 @functools.partial(
@@ -508,8 +469,8 @@ def interpolate_3d(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Interpolates a 3-D (or multi-channel 3-D) field at (lon, sin_lat, sigma).
 
@@ -549,12 +510,14 @@ def interpolate_3d(
       used to bound `T′ = T − T_ref(σ)` transport in full temperature,
       where a bound on T′ across levels with different `T_ref` would be
       gauge-dependent. Ignored without a limiter.
-    method: 'gather', 'matmul', or None (auto-selected: 'matmul' on TPU or
-      when `grid.spmd_mesh` shards a spatial axis, 'gather' otherwise).
-      'gather' reads the stencil points directly. 'matmul' selects them with
-      one-hot matrix products built inside a fixed window around each
-      query's arrival point (see `max_lat_shift` and `max_vertical_shift`).
-      Both methods evaluate the same (clamped) queries and agree to rounding.
+    method: 'gather', 'pallas' or None, which selects 'pallas' on TPU and
+      'gather' on other platforms. 'gather' reads the stencil points directly,
+      which is slow on TPU. 'pallas' is a kernel for TPU. It needs float32,
+      grid-aligned queries, both of the limits below, and levels that are
+      divisible by the shards of the grid along 'z', and raises an error
+      otherwise. TPUs before v5 have so little on-chip memory that fine grids
+      or many levels do not fit, which is an error too. Both methods evaluate
+      the same (clamped) queries and agree to rounding.
     max_lat_shift: limit, in latitude cells, on the meridional displacement
       of grid-aligned queries: those laid out as
       `lon.shape == (layers, *grid.nodal_shape)`, where query `[k, i, j]` is
@@ -573,115 +536,39 @@ def interpolate_3d(
       equatorward limit acts. The clamp is applied by both methods whenever
       the shift is given, so results do not depend on the backend and the
       shift must exceed the largest displacement a time step should
-      represent faithfully. 'matmul' builds each stencil in a window of
-      `2 * S + stencil` latitude rows (stencil is 2 for 'linear' and 4 for
-      'cubic'), clipped to the ends of the halo-extended latitude axis;
-      clamping keeps every stencil point inside it. None disables both the
-      clamp and the window, as does any other query layout (such queries
+      represent faithfully. Larger limits need more on-chip memory on TPU.
+      None disables the clamp, as does any other query layout (such queries
       are interpolated where they are). Clamping needs both shifts; None for
       either disables it in both directions.
     max_vertical_shift: the same limit in the vertical, in cells of
       `sigma_nodes` (z): the departure σ of a grid-aligned query arriving at
       level k is clamped to `[z[k - S], z[k + S + 1])` with
       `S = max(1, max_vertical_shift)` (intersected with `[z[0], z[-1]]`).
-      For 'matmul' it is the
-      half-width of a window of `2 * max(1, max_vertical_shift) + stencil`
-      levels (stencil 2 for `vertical_order='linear'`, 4 for 'cubic'). The
-      limiter's bracketing cell, the `limiter_bound_reference` shift, and
+      The limiter's bracketing cell, the `limiter_bound_reference` shift, and
       any trilinear companion output are those of the clamped query.
 
   Returns:
     Interpolated values of shape `(*channels, *lon.shape)`.
   """
-  lagrange_interpolation.validate_limiter(limiter)
-  validate_window_shift('max_lat_shift', max_lat_shift)
-  validate_window_shift('max_vertical_shift', max_vertical_shift)
-  resolved = _resolve_interpolation_method(method, grid)
-  if vertical_order not in ('linear', 'cubic'):
-    raise ValueError(f'unsupported {vertical_order=}')
   field = jnp.asarray(field)
-  lon = jnp.asarray(lon)
-  sin_lat = jnp.asarray(sin_lat)
-  sigma = jnp.asarray(sigma)
-  min_levels = 2 if vertical_order == 'linear' else 4
-  if len(sigma_nodes) < min_levels:
-    raise ValueError(
-        f'{vertical_order} vertical interpolation requires at least'
-        f' {min_levels} levels'
-    )
-  if (
-      field.ndim < 3
-      or field.shape[-3] != len(sigma_nodes)
-      or field.shape[-2:] != grid.nodal_shape
-  ):
-    raise ValueError(
-        f'expected field of shape [..., {len(sigma_nodes)}, '
-        f'{grid.nodal_shape[0]}, {grid.nodal_shape[1]}]; got {field.shape}'
-    )
-
+  _check_field_shape(field, grid, sigma_nodes)
   channel_shape = field.shape[:-3]
-  c_total = math.prod(channel_shape)
-  if c_total == 0 or lon.size == 0:
-    return jnp.zeros((*channel_shape, *lon.shape), dtype=field.dtype)
-
-  fields_4d = field.reshape((c_total,) + field.shape[-3:])
-  if resolved == 'gather':
-    # Windowed queries are clamped exactly as the 'matmul' method clamps them.
-    lat_bounds, sigma_bounds = lagrange_interpolation.window_clamp_bounds_3d(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        order,
-        max_lat_shift,
-        max_vertical_shift,
-    )
-    out_4d, _ = lagrange_interpolation.interpolate_3d_gather(
-        fields_4d,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        order=order,
-        limiter=limiter,
-        vertical_order=vertical_order,
-        limiter_bound_reference=limiter_bound_reference,
-        lat_bounds=lat_bounds,
-        sigma_bounds=sigma_bounds,
-    )
-  elif lagrange_interpolation.is_windowed_3d(
-      lon, grid, max_lat_shift, max_vertical_shift
-  ):
-    out_4d, _ = semi_lagrangian_matmul.interpolate_3d_grid(
-        fields_4d,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        jnp.asarray(sigma_nodes),
-        order=order,
-        limiter=limiter,
-        vertical_order=vertical_order,
-        limiter_bound_reference=limiter_bound_reference,
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-    )
-  else:
-    out_4d = semi_lagrangian_matmul.interpolate_3d_points(
-        fields_4d,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        jnp.asarray(sigma_nodes),
-        order=order,
-        limiter=limiter,
-        vertical_order=vertical_order,
-        limiter_bound_reference=limiter_bound_reference,
-    )
-  return out_4d.reshape((*channel_shape, *lon.shape))
+  out, _ = _interpolate_3d_mixed(
+      field.reshape((math.prod(channel_shape),) + field.shape[-3:]),
+      grid,
+      lon,
+      sin_lat,
+      sigma,
+      sigma_nodes,
+      order=order,
+      limiter=limiter,
+      vertical_order=vertical_order,
+      limiter_bound_reference=limiter_bound_reference,
+      method=method,
+      max_lat_shift=max_lat_shift,
+      max_vertical_shift=max_vertical_shift,
+  )
+  return out.reshape((*channel_shape, *out.shape[1:]))
 
 
 def _interpolate_3d_mixed(
@@ -699,8 +586,8 @@ def _interpolate_3d_mixed(
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray | None]:
   """Interpolates a stack of fields of which only some channels are limited.
 
@@ -718,154 +605,101 @@ def _interpolate_3d_mixed(
   lagrange_interpolation.validate_limiter(limiter)
   validate_window_shift('max_lat_shift', max_lat_shift)
   validate_window_shift('max_vertical_shift', max_vertical_shift)
-  resolved = _resolve_interpolation_method(method, grid)
+  if vertical_order not in ('linear', 'cubic'):
+    raise ValueError(f'unsupported {vertical_order=}')
   fields_4d = jnp.asarray(fields_4d)
   lon = jnp.asarray(lon)
   sin_lat = jnp.asarray(sin_lat)
   sigma = jnp.asarray(sigma)
-  c_total = fields_4d.shape[0]
-  eff_lim_start = min(c_total, max(0, limited_channel_start))
-
-  if resolved == 'gather':
-    min_levels = 2 if vertical_order == 'linear' else 4
-    if len(sigma_nodes) < min_levels:
-      raise ValueError(
-          f'{vertical_order} vertical interpolation requires at least'
-          f' {min_levels} levels'
-      )
-    if (
-        fields_4d.ndim != 4
-        or fields_4d.shape[1] != len(sigma_nodes)
-        or fields_4d.shape[2:] != grid.nodal_shape
-    ):
-      raise ValueError(
-          f'expected fields_4d of shape [C, {len(sigma_nodes)}, '
-          f'{grid.nodal_shape[0]}, {grid.nodal_shape[1]}]; got'
-          f' {fields_4d.shape}'
-      )
-    if c_total == 0 or lon.size == 0:
-      out_zero = jnp.zeros((c_total, *lon.shape), dtype=fields_4d.dtype)
-      if trilinear_channel_start is not None:
-        eff_tri = min(c_total, max(0, trilinear_channel_start))
-        return out_zero, jnp.zeros(
-            (c_total - eff_tri, *lon.shape), dtype=fields_4d.dtype
-        )
-      return out_zero, None
-    lat_bounds, sigma_bounds = lagrange_interpolation.window_clamp_bounds_3d(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        order,
-        max_lat_shift,
-        max_vertical_shift,
+  min_levels = 2 if vertical_order == 'linear' else 4
+  if len(sigma_nodes) < min_levels:
+    raise ValueError(
+        f'{vertical_order} vertical interpolation requires at least'
+        f' {min_levels} levels'
     )
-    return lagrange_interpolation.interpolate_3d_gather(
-        fields_4d,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        sigma_nodes,
-        lat_bounds=lat_bounds,
-        sigma_bounds=sigma_bounds,
-        order=order,
-        limiter=limiter if eff_lim_start < c_total else None,
-        vertical_order=vertical_order,
-        limiter_bound_reference=(
-            limiter_bound_reference
-            if limiter is not None and eff_lim_start < c_total
-            else None
-        ),
-        limited_channel_start=eff_lim_start,
-        trilinear_channel_start=trilinear_channel_start,
-    )
-
-  if (
-      c_total > 0
-      and lon.size > 0
-      and lagrange_interpolation.is_windowed_3d(
-          lon, grid, max_lat_shift, max_vertical_shift
-      )
-  ):
-    return semi_lagrangian_matmul.interpolate_3d_grid(
-        fields_4d,
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        jnp.asarray(sigma_nodes),
-        order=order,
-        limiter=limiter if eff_lim_start < c_total else None,
-        vertical_order=vertical_order,
-        limiter_bound_reference=limiter_bound_reference,
-        max_lat_shift=max_lat_shift,
-        max_vertical_shift=max_vertical_shift,
-        limited_channel_start=eff_lim_start,
-        trilinear_channel_start=trilinear_channel_start,
-    )
-
-  common_kw = dict(
-      grid=grid,
-      lon=lon,
-      sin_lat=sin_lat,
-      sigma=sigma,
-      sigma_nodes=sigma_nodes,
+  _check_field_shape(fields_4d, grid, sigma_nodes)
+  num_channels = fields_4d.shape[0]
+  limited_start = min(num_channels, max(0, limited_channel_start))
+  if num_channels == 0 or lon.size == 0:
+    out = jnp.zeros((num_channels, *lon.shape), dtype=fields_4d.dtype)
+    if trilinear_channel_start is None:
+      return out, None
+    return out, out[max(0, trilinear_channel_start) :]
+  if limited_start == num_channels:
+    limiter = None
+  return _implementation(method, grid).interpolate_3d(
+      fields_4d,
+      grid,
+      lon,
+      sin_lat,
+      sigma,
+      sigma_nodes,
       order=order,
+      limiter=limiter,
       vertical_order=vertical_order,
-      method=method,
+      limiter_bound_reference=(
+          None if limiter is None else limiter_bound_reference
+      ),
       max_lat_shift=max_lat_shift,
       max_vertical_shift=max_vertical_shift,
+      limited_channel_start=limited_start,
+      trilinear_channel_start=trilinear_channel_start,
   )
-  if limiter is None or eff_lim_start == 0 or eff_lim_start == c_total:
-    eff_lim = limiter if eff_lim_start < c_total else None
-    out = interpolate_3d(
-        fields_4d,
-        limiter=eff_lim,
-        limiter_bound_reference=limiter_bound_reference if eff_lim else None,
-        **common_kw,
-    )
-  else:
-    out_unlim = interpolate_3d(
-        fields_4d[:eff_lim_start], limiter=None, **common_kw
-    )
-    out_lim = interpolate_3d(
-        fields_4d[eff_lim_start:],
-        limiter=limiter,
-        limiter_bound_reference=limiter_bound_reference,
-        **common_kw,
-    )
-    out = jnp.concatenate([out_unlim, out_lim], axis=0)
 
-  out_lin = None
-  if trilinear_channel_start is not None:
-    if (
-        order == 'linear'
-        and vertical_order == 'linear'
-        and (
-            limiter is None
-            or eff_lim_start >= c_total
-            or trilinear_channel_start >= c_total
-        )
-    ):
-      out_lin = out[trilinear_channel_start:]
-    else:
-      out_lin = interpolate_3d(
-          fields_4d[trilinear_channel_start:],
-          grid=grid,
-          lon=lon,
-          sin_lat=sin_lat,
-          sigma=sigma,
-          sigma_nodes=sigma_nodes,
-          order='linear',
-          limiter=None,
-          vertical_order='linear',
-          method=method,
-          max_lat_shift=max_lat_shift,
-          max_vertical_shift=max_vertical_shift,
-      )
-  return out, out_lin
+
+def _interpolate_3d_wind_and_sigma_dot(
+    wind: Array,
+    sigma_dot: Array,
+    grid: spherical_harmonic.Grid,
+    lon: Array,
+    sin_lat: Array,
+    sigma: Array,
+    centers: np.ndarray,
+    boundaries: np.ndarray,
+    *,
+    method: InterpolationMethod | None,
+    max_lat_shift: int | None,
+    max_vertical_shift: int | None,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+  """Trilinear interpolation of the wind and vertical velocity at shared points.
+
+  Args:
+    wind: [C, len(centers), *grid.nodal_shape].
+    sigma_dot: [len(boundaries), *grid.nodal_shape].
+    grid: the horizontal grid.
+    lon: longitudes of the points, [len(centers), *grid.nodal_shape].
+    sin_lat: sine of their latitudes.
+    sigma: their σ coordinates.
+    centers: levels of `wind`.
+    boundaries: levels of `sigma_dot`.
+    method: see `interpolate_3d`.
+    max_lat_shift: see `interpolate_3d`.
+    max_vertical_shift: see `interpolate_3d`.
+
+  Returns:
+    Both fields at the points.
+  """
+  points = (lon, sin_lat, sigma)
+  limits = dict(
+      max_lat_shift=max_lat_shift, max_vertical_shift=max_vertical_shift
+  )
+  # One pass for both, if possible, finds the horizontal stencils only once.
+  if (
+      wind.shape[1:] == lon.shape == (len(centers),) + grid.nodal_shape
+      and sigma_dot.shape == (len(boundaries),) + grid.nodal_shape
+      and min(len(centers), len(boundaries)) >= 2
+  ):
+    implementation = _implementation(method, grid)
+    return implementation.interpolate_3d_wind_and_sigma_dot(
+        wind, sigma_dot, grid, *points, centers, boundaries, **limits
+    )
+  interpolate = functools.partial(
+      interpolate_3d, order='linear', method=method, **limits
+  )
+  return (
+      interpolate(wind, grid, *points, centers),
+      interpolate(sigma_dot, grid, *points, boundaries),
+  )
 
 
 #  =============================================================================
@@ -927,7 +761,7 @@ def horizontal_departure_points(
     iterations: int = 2,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
 ) -> DeparturePoints:
   """Solves for departure points of horizontal-only trajectories.
 
@@ -965,8 +799,8 @@ def horizontal_departure_points(
     initial_guess: optional departure points to warm-start the iteration
       (e.g. a predictor stage's or the previous step's solution, following
       the IFS practice noted above); defaults to the arrival points.
-    method: 'gather', 'matmul', or None (auto-selected per backend/mesh); see
-      `interpolate_3d`.
+    method: 'gather', 'pallas', or None (auto-selected per
+      backend/mesh); see `interpolate_3d`.
     max_lat_shift: latitude displacement limit, in cells, of the transport
       this solve serves (see `interpolate_3d`). The trajectory midpoint lies
       about half as far from the arrival point as the departure point, so
@@ -974,7 +808,7 @@ def horizontal_departure_points(
       `max(1, (max_lat_shift + 1) // 2)`: a midpoint beyond it is clamped to
       that window (on both methods), which also bounds the departure
       displacement. The returned departure points themselves are not
-      clamped. None disables the clamp and the 'matmul' window.
+      clamped. None disables the clamp.
 
   Returns:
     DeparturePoints with fields of shape [*batch, longitude_nodes,
@@ -1035,8 +869,8 @@ def departure_points_3d(
     vertical_nodes: VerticalNodes | None = None,
     initial_guess: DeparturePoints | None = None,
     method: InterpolationMethod | None = None,
-    max_lat_shift: int | None = DEFAULT_MAX_SHIFT,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_lat_shift: int | None = DEFAULT_MAX_LAT_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> DeparturePoints:
   """Solves for 3-D departure points of trajectories arriving at layer centers.
 
@@ -1061,8 +895,8 @@ def departure_points_3d(
       `sigma_dot` the rate of change of that node coordinate).
     initial_guess: optional departure points to warm-start the iteration;
       defaults to the arrival points. See `horizontal_departure_points`.
-    method: 'gather', 'matmul', or None (auto-selected per backend/mesh); see
-      `interpolate_3d`.
+    method: 'gather', 'pallas', or None (auto-selected per
+      backend/mesh); see `interpolate_3d`.
     max_lat_shift: latitude displacement limit, in cells, of the transport
       this solve serves (see `interpolate_3d`).
     max_vertical_shift: vertical displacement limit, in cells, of the same.
@@ -1073,7 +907,7 @@ def departure_points_3d(
       midpoint beyond them is clamped to those windows (on both methods),
       which also bounds the departure displacement. The returned departure
       points themselves are not clamped. None for either shift disables the
-      clamp and the 'matmul' window.
+      clamp.
 
   Returns:
     DeparturePoints with fields of shape [layers, longitude_nodes,
@@ -1128,31 +962,6 @@ def departure_points_3d(
           )
       )
   )
-  resolved_mid_method = _resolve_interpolation_method(method, grid)
-  can_fuse_midpoint = (
-      u.ndim == 3
-      and u.shape == (len(centers_np),) + grid.nodal_shape
-      and sigma_dot_arr.shape == (len(boundaries_np),) + grid.nodal_shape
-      and len(centers_np) >= 2
-      and len(boundaries_np) >= 2
-  )
-  use_fused_matmul = (
-      resolved_mid_method == 'matmul'
-      and can_fuse_midpoint
-      and mid_lat_shift is not None
-      and mid_vertical_shift is not None
-      and semi_lagrangian_matmul.mesh_z_shards(grid.spmd_mesh) == 1
-  )
-  use_fused_gather = resolved_mid_method == 'gather' and can_fuse_midpoint
-  interpolate = functools.partial(
-      interpolate_3d,
-      grid=grid,
-      order='linear',
-      method=method,
-      max_lat_shift=mid_lat_shift,
-      max_vertical_shift=mid_vertical_shift,
-  )
-
   if initial_guess is None:
     departure = arrival
     sigma_departure = sigma_arrival
@@ -1178,42 +987,19 @@ def departure_points_3d(
       midpoint = _normalize((arrival + departure) / 2)
       sigma_mid = (sigma_arrival + sigma_departure) / 2
       lon_mid, sin_lat_mid = cartesian_to_lon_sin_lat(midpoint)
-      if use_fused_matmul:
-        wind_mid, sigma_dot_mid = (
-            semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot(
-                wind,
-                sigma_dot_arr,
-                grid,
-                lon_mid,
-                sin_lat_mid,
-                sigma_mid,
-                centers_np,
-                boundaries_np,
-                max_lat_shift=mid_lat_shift,
-                max_vertical_shift=mid_vertical_shift,
-            )
-        )
-      elif use_fused_gather:
-        wind_mid, sigma_dot_mid = (
-            lagrange_interpolation.interpolate_3d_wind_and_sigma_dot_gather(
-                wind,
-                sigma_dot_arr,
-                grid,
-                lon_mid,
-                sin_lat_mid,
-                sigma_mid,
-                centers_np,
-                boundaries_np,
-                max_lat_shift=mid_lat_shift,
-                max_vertical_shift=mid_vertical_shift,
-            )
-        )
-      else:
-        point = dict(lon=lon_mid, sin_lat=sin_lat_mid, sigma=sigma_mid)
-        wind_mid = interpolate(wind, sigma_nodes=centers_np, **point)
-        sigma_dot_mid = interpolate(
-            sigma_dot_arr, sigma_nodes=boundaries_np, **point
-        )
+      wind_mid, sigma_dot_mid = _interpolate_3d_wind_and_sigma_dot(
+          wind,
+          sigma_dot_arr,
+          grid,
+          lon_mid,
+          sin_lat_mid,
+          sigma_mid,
+          centers_np,
+          boundaries_np,
+          method=method,
+          max_lat_shift=mid_lat_shift,
+          max_vertical_shift=mid_vertical_shift,
+      )
     departure = _normalize(arrival - angular_dt * wind_mid)
     sigma_departure = jnp.clip(
         sigma_arrival - dt * sigma_dot_mid,
@@ -1276,7 +1062,7 @@ def transport_scalar(
     *,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
     limiter_bound_reference: Array | None = None,
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> jnp.ndarray:
   """Remaps scalar field(s) to arrival points along 3-D trajectories.
 
@@ -1295,7 +1081,7 @@ def transport_scalar(
     max_vertical_shift: vertical displacement limit, in levels; the latitude
       limit is the interpolator's `max_lat_shift`. A departure point beyond
       either limit is interpolated at the edge of the window (on both
-      methods); None for either disables the clamp and the 'matmul' window.
+      methods); None for either disables the clamp.
       See `interpolate_3d`.
 
   Returns:
@@ -1386,7 +1172,7 @@ def transport_wind(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Remaps horizontal winds to arrival points along 3-D trajectories.
 
@@ -1425,7 +1211,7 @@ def transport_wind(
     max_vertical_shift: vertical displacement limit, in levels; the latitude
       limit is the interpolator's `max_lat_shift`. A departure point beyond
       either limit is interpolated at the edge of the window (on both
-      methods); None for either disables the clamp and the 'matmul' window.
+      methods); None for either disables the clamp.
       See `interpolate_3d`.
 
   Returns:
@@ -1486,7 +1272,7 @@ def transport_wind_and_scalars(
     rotate: bool = True,
     planetary_rotation_rate: float | None = None,
     vertical_order: Literal['linear', 'cubic'] = 'linear',
-    max_vertical_shift: int | None = DEFAULT_MAX_SHIFT,
+    max_vertical_shift: int | None = DEFAULT_MAX_VERTICAL_SHIFT,
 ) -> TransportedWindAndScalars:
   """Remaps winds and scalars along the same 3-D trajectories in one pass.
 

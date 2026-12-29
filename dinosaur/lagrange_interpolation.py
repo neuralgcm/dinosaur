@@ -20,21 +20,21 @@ the horizontal and vertical Lagrange stencils (indices and weights) of a set
 of query points, the clamp that limits grid-aligned queries to a window
 around their arrival point, and the cell bounds of the quasi-monotone
 limiter. It also holds the 'gather' kernels, which read the stencil values
-with indexed gathers: the fast path on a single CPU or GPU.
+with indexed gathers: the fast path on CPUs and GPUs.
 
-`semi_lagrangian_matmul` implements the same interpolation with matrix
-products, for TPUs and SPMD meshes. Both are the implementation of the
-public API in `semi_lagrangian` and may change without notice.
+`semi_lagrangian_pallas` implements the same interpolation with a kernel for
+TPUs. Both are the implementation of the public API in `semi_lagrangian` and may
+change without notice.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
 import functools
 import math
 from typing import Literal, NamedTuple
 
-from dinosaur import jax_numpy_utils
 from dinosaur import spherical_harmonic
 from dinosaur import typing
 import jax
@@ -47,11 +47,6 @@ Array = typing.Array
 # All `einsum`s should be done at highest available precision.
 einsum = functools.partial(jnp.einsum, precision=jax.lax.Precision.HIGHEST)
 
-# Largest 1-D node/table axis whose lookup is done with a one-hot MXU dot (or a
-# broadcast compare) instead of a scalar gather or `searchsorted`. The one-hot
-# has one column per node, so this bounds its size.
-ONE_HOT_LOOKUP_MAX_NODES = 512
-
 
 def effective_window_shift(max_shift: int) -> int:
   """Window half-width actually used: a `max_shift` of 0 is treated as 1."""
@@ -60,24 +55,21 @@ def effective_window_shift(max_shift: int) -> int:
 
 # Clamping departures to the stencil windows.
 #
-# The 'matmul' interpolation builds each grid-aligned query's stencil inside a
-# window around its arrival point; a stencil point outside that window would
-# silently get no weight. Instead, whenever windows are in use (both backends,
-# whenever the caller gives the shifts), the interpolation query is clamped
-# into the window before its stencil is built: latitude and σ are limited so
-# that the bracketing cell is at most `max(1, shift)` cells from the arrival
-# cell, the displacement limit a CFL condition would impose. Every window of
-# the 'matmul' paths (main, limiter bracketing cell, trilinear, level-blocked)
-# contains the cells this allows, so with the clamp 'matmul' and 'gather'
-# interpolate the same query and agree to rounding.
+# The 'pallas' kernel reads each grid-aligned query's stencil from a window
+# around its arrival point, whose size determines the on-chip memory it needs,
+# and sharded grids only exchange the values in it. So whenever the caller
+# gives the shifts, the interpolation query is clamped into the window before
+# its stencil is built, by both methods: latitude and σ are limited so that the
+# bracketing cell is at most `max(1, shift)` cells from the arrival cell, the
+# displacement limit a CFL condition would impose.
 #
 # The upper bound is one ulp (of the query dtype) below the first node beyond
 # the window, which keeps the bracketing cell inside the window under every
-# cell search (`searchsorted` and the TPU threshold one-hot alike) while the
+# cell search (in 'gather' and the 'pallas' kernel alike) while the
 # interpolated value is the window-edge value to rounding. The lower bound is
 # the lowest node of the lowest allowed cell, whose cell search returns that
 # cell. The clamp acts on latitude (after the arctan2 of sin_lat) and on σ
-# inside the stencil builders, so every gather, matmul and fused path clamps
+# inside the stencil builders, so every gather, kernel and fused path clamps
 # the same query, and the bounds are static per arrival row/level (no table
 # lookups or gathers in the per-query work).
 
@@ -173,12 +165,12 @@ def level_clamp_bounds(
 ) -> tuple[jax.Array, jax.Array]:
   """Vertical clamp of grid-aligned queries, per arrival level.
 
-  Query level `q` arrives at node level `k = min(q, len(nodes) - 1)` (as in
-  the 'matmul' windows). Its bracketing cell is limited to `[k - S, k + S]`
-  (S = `max(1, max_vertical_shift)`), intersected with the `len(nodes) - 1`
-  cells; so σ is clamped to `[nodes[lo_k], nodes[hi_k + 1])`, closed at the
-  top when `hi_k + 1` is the last node (where σ is clipped anyway). The node
-  values are those of `nodes` cast to `dtype`, as in the stencil builder.
+  Query level `q` arrives at node level `k = min(q, len(nodes) - 1)`. Its
+  bracketing cell is limited to `[k - S, k + S]` (S = `max(1,
+  max_vertical_shift)`), intersected with the `len(nodes) - 1` cells; so σ is
+  clamped to `[nodes[lo_k], nodes[hi_k + 1])`, closed at the top when `hi_k + 1`
+  is the last node (where σ is clipped anyway). The node values are those of
+  `nodes` cast to `dtype`, as in the stencil builder.
 
   As in `lat_clamp_bounds` the limit is on the bracketing cell, which keeps
   the vertical windows a fixed set of levels around `k`: cell `k` starts at
@@ -223,33 +215,6 @@ def is_windowed_3d(
   )
 
 
-def window_clamp_bounds_3d(
-    grid: spherical_harmonic.Grid,
-    lon: jax.Array,
-    sin_lat: jax.Array,
-    sigma: jax.Array,
-    sigma_nodes: Array,
-    order: str,
-    max_lat_shift: int | None,
-    max_vertical_shift: int | None,
-) -> tuple[tuple[Array, Array] | None, tuple[Array, Array] | None]:
-  """Clamp bounds, broadcastable against `lon`, of windowed 3-D queries.
-
-  Returns `(lat_bounds, sigma_bounds)` for grid-aligned queries with both
-  shifts given (`is_windowed_3d`), and `(None, None)` otherwise.
-  """
-  if not is_windowed_3d(lon, grid, max_lat_shift, max_vertical_shift):
-    return None, None
-  lat_bounds = lat_clamp_bounds(grid, max_lat_shift, order, sin_lat.dtype)
-  lo, hi = level_clamp_bounds(
-      sigma_nodes, lon.shape[0], max_vertical_shift, sigma.dtype
-  )
-  return lat_bounds, (
-      lo[:, jnp.newaxis, jnp.newaxis],
-      hi[:, jnp.newaxis, jnp.newaxis],
-  )
-
-
 def target_platform(grid: spherical_harmonic.Grid) -> str:
   """Platform ('cpu', 'gpu' or 'tpu') the interpolation is compiled for.
 
@@ -290,7 +255,7 @@ def _lagrange_weights_tuple(
   )
 
 
-def _uniform_lagrange_weights_tuple(
+def uniform_lagrange_weights(
     alpha: jax.Array, order: str
 ) -> tuple[jax.Array, ...]:
   """Closed-form Lagrange weights on unit-spaced nodes, `alpha` in [0, 1)."""
@@ -407,6 +372,38 @@ def extend_with_pole_halo(field: Array, grid: spherical_harmonic.Grid) -> Array:
   return jnp.concatenate([south, phys, north], axis=-1)
 
 
+class SourceBuffer(NamedTuple):
+  """The part of the fields, with halos, that some queries need.
+
+  Attributes:
+    values: [channel, (level,) longitude, latitude] fields, with all longitudes,
+      but maybe only some of the levels and of the latitudes of
+      `extend_with_pole_halo`.
+    row: first latitude of `extend_with_pole_halo` in the buffer, or None if it
+      has all.
+    level: first level in the buffer, or None if it has all.
+  """
+
+  values: jax.Array
+  row: jax.Array | None = None
+  level: jax.Array | None = None
+
+
+def source_buffer(
+    fields: Array | SourceBuffer, grid: spherical_harmonic.Grid
+) -> SourceBuffer:
+  if isinstance(fields, SourceBuffer):
+    return fields
+  return SourceBuffer(extend_with_pole_halo(fields, grid))
+
+
+def _relative_to(indices, first: jax.Array | None):
+  """Indices into a buffer that starts at index `first`."""
+  if first is None:
+    return indices
+  return tuple(i - first.astype(i.dtype) for i in indices)
+
+
 def _stencil_offsets(order: str) -> np.ndarray:
   """Returns stencil offsets relative to the lower bracketing node."""
   if order == 'linear':
@@ -418,29 +415,54 @@ def _stencil_offsets(order: str) -> np.ndarray:
 
 
 def _searchsorted_right_minus_one(
-    nodes_1d: jax.Array, x: jax.Array, is_tpu: bool
+    nodes_1d: jax.Array, x: jax.Array
 ) -> jax.Array:
-  """`searchsorted(nodes_1d, x, side='right') - 1` without `[..., 1]` tiles."""
-  if nodes_1d.shape[0] <= ONE_HOT_LOOKUP_MAX_NODES and (x.ndim <= 2 or is_tpu):
-    return (x[..., jnp.newaxis] >= nodes_1d).sum(axis=-1, dtype=jnp.int32) - 1
-  return (jnp.searchsorted(nodes_1d, x, side='right') - 1).astype(jnp.int32)
+  """`searchsorted(nodes_1d, x, side='right') - 1`."""
+  num_nodes = nodes_1d.shape[0]
+  # Unrolled binary search, like `searchsorted(..., method='scan_unrolled')`, but
+  # the first index is a scalar here: JAX looks up the same node for all queries,
+  # which XLA spends seconds on constant folding.
+  last = jnp.int32(num_nodes - 1)
+  index = jnp.int32(0)
+  for bit in reversed(range((num_nodes - 1).bit_length())):
+    candidate = index + jnp.int32(2**bit)
+    node = nodes_1d[jnp.minimum(candidate, last)]
+    index = jnp.where((candidate <= last) & (x >= node), candidate, index)
+  return jnp.where(x >= nodes_1d[0], index, -1)
 
 
-def _tpu_step_diff_one_hot(
-    x: jax.Array, thresholds_1d: jax.Array, dtype: jnp.dtype
-) -> jax.Array:
-  """Builds the exact 1-D cell one-hot from boolean threshold step diffs."""
-  num_thresh = thresholds_1d.shape[0]
-  if num_thresh == 0:
-    return jnp.ones((*x.shape, 1), dtype=dtype)
-  ge = x[..., jnp.newaxis] >= thresholds_1d
-  if num_thresh == 1:
-    oh_bool = jnp.concatenate([~ge, ge], axis=-1)
+def latitude_cell_table(
+    phi_extended: np.ndarray,
+    order: str,
+    include_linear_fractions: bool,
+    dtype: jnp.dtype,
+) -> np.ndarray:
+  """Constants of the latitude stencil, one row per usable bracketing cell.
+
+  The columns are (node, 1 / cell width, cell index) for 'linear' and (four
+  nodes, four reciprocal Lagrange denominators, cell index[, 1 / cell width])
+  for 'cubic' order.
+  """
+  offsets = _stencil_offsets(order)
+  c_min = -int(offsets[0])
+  c_max = phi_extended.size - 1 - int(offsets[-1])
+  n_starts = c_max - c_min + 1
+  # Round nodes to `dtype` before computing denominators so the precomputed
+  # reciprocals match `phi - node` (partition of unity).
+  nodes = phi_extended.astype(dtype).astype(np.float64)
+  cell = np.arange(c_min, c_max + 1, dtype=np.float64)
+  if order == 'linear':
+    columns = [nodes[:-1], 1.0 / np.diff(nodes), cell]
   else:
-    oh_bool = jnp.concatenate(
-        [~ge[..., :1], ge[..., :-1] & ~ge[..., 1:], ge[..., -1:]], axis=-1
-    )
-  return oh_bool.astype(dtype)
+    stencil = [nodes[a : a + n_starts] for a in range(4)]
+    inv_den = [
+        1.0 / math.prod(stencil[i] - stencil[j] for j in range(4) if j != i)
+        for i in range(4)
+    ]
+    columns = [*stencil, *inv_den, cell]
+    if include_linear_fractions:
+      columns.append(1.0 / (stencil[2] - stencil[1]))
+  return np.stack(columns, axis=-1)
 
 
 class HorizontalStencil(NamedTuple):
@@ -474,6 +496,49 @@ class HorizontalStencil(NamedTuple):
   linear_fractions: tuple[jax.Array, jax.Array] | None
 
 
+def latitude_from_sin(sin_lat: jax.Array) -> jax.Array:
+  """Latitude of points given by the sine of their latitude."""
+  # Latitude via arctan2 rather than arcsin: for |sin_lat| within float
+  # rounding of 1 (a trajectory point on a pole), arcsin has an infinite
+  # derivative and its reverse-mode gradient becomes NaN. The epsilon keeps
+  # the gradient finite while perturbing the pole latitude by less than
+  # 1e-6 radians.
+  sin_lat = jnp.clip(sin_lat, -1, 1)
+  cos_lat = jnp.sqrt(jnp.maximum(1 - jnp.square(sin_lat), 1e-12))
+  return jnp.arctan2(sin_lat, cos_lat)
+
+
+def latitude_stencil_from_constants(
+    phi: jax.Array,
+    packed: Sequence[jax.Array],
+    order: str,
+    include_linear_fractions: bool,
+) -> tuple[jax.Array, tuple[jax.Array, ...], jax.Array | None]:
+  """Latitude part of `horizontal_stencil`, from `latitude_cell_table` rows.
+
+  Returns:
+    `(lat_cell, lat_weights, alpha_lat)`, the last one None unless requested.
+  """
+  if order == 'linear':
+    frac = (phi - packed[0]) * packed[1]
+    lat_cell = jnp.rint(packed[2]).astype(jnp.int32)
+    alpha_lat = frac if include_linear_fractions else None
+    return lat_cell, (1.0 - frac, frac), alpha_lat
+  d0 = phi - packed[0]
+  d1 = phi - packed[1]
+  d2 = phi - packed[2]
+  d3 = phi - packed[3]
+  lat_weights = (
+      d1 * d2 * d3 * packed[4],
+      d0 * d2 * d3 * packed[5],
+      d0 * d1 * d3 * packed[6],
+      d0 * d1 * d2 * packed[7],
+  )
+  lat_cell = jnp.rint(packed[8]).astype(jnp.int32)
+  alpha_lat = d1 * packed[9] if include_linear_fractions else None
+  return lat_cell, lat_weights, alpha_lat
+
+
 def horizontal_stencil(
     grid: spherical_harmonic.Grid,
     lon: Array,
@@ -492,14 +557,7 @@ def horizontal_stencil(
   """
   offsets = _stencil_offsets(order)
   lon = jnp.asarray(lon)
-  # Latitude via arctan2 rather than arcsin: for |sin_lat| within float
-  # rounding of 1 (a trajectory point on a pole), arcsin has an infinite
-  # derivative and its reverse-mode gradient becomes NaN. The epsilon keeps
-  # the gradient finite while perturbing the pole latitude by less than
-  # 1e-6 radians.
-  sin_lat = jnp.clip(jnp.asarray(sin_lat), -1, 1)
-  cos_lat = jnp.sqrt(jnp.maximum(1 - jnp.square(sin_lat), 1e-12))
-  phi = jnp.arctan2(sin_lat, cos_lat)
+  phi = latitude_from_sin(jnp.asarray(sin_lat))
   if lat_bounds is not None:
     # Clamped on φ itself (not on sin_lat before the arctan2, whose rounding
     # could move a point on a window edge into the next cell).
@@ -514,7 +572,7 @@ def horizontal_stencil(
   u_lon = (lon - lon0) * inv_lon_spacing
   lon_cell = jnp.floor(u_lon).astype(jnp.int32)
   alpha_lon = u_lon - lon_cell.astype(u_lon.dtype)
-  lon_weights = _uniform_lagrange_weights_tuple(alpha_lon, order)
+  lon_weights = uniform_lagrange_weights(alpha_lon, order)
   lon_indices = tuple((lon_cell + int(off)) % n_lon for off in offsets)
 
   # Latitude nodes are non-uniform; locate the bracketing ring on the
@@ -523,74 +581,19 @@ def horizontal_stencil(
   c_min = -int(offsets[0])
   c_max = phi_extended.size - 1 - int(offsets[-1])
   alpha_lat = None
-  is_tpu = targets_tpu(grid)
-  if is_tpu and phi_extended.size <= ONE_HOT_LOOKUP_MAX_NODES:
-    n_starts = c_max - c_min + 1
-    thresholds = jnp.asarray(
-        phi_extended[c_min + 1 : c_max + 1], dtype=phi.dtype
+  phi_ext_jax = jnp.asarray(phi_extended, dtype=phi.dtype)
+  lat_cell = _searchsorted_right_minus_one(phi_ext_jax, phi)
+  # Physical points always satisfy |φ| <= π/2, which keeps cubic stencils
+  # within the extended axis; clip for numerical safety only.
+  lat_cell = jnp.clip(lat_cell, c_min, c_max)
+  lat_indices = tuple(lat_cell + int(off) for off in offsets)
+  lat_nodes = tuple(phi_ext_jax[idx] for idx in lat_indices)
+  lat_weights = _lagrange_weights_tuple(phi, lat_nodes)
+  if include_linear_fractions:
+    c0_pos = c_min
+    alpha_lat = (phi - lat_nodes[c0_pos]) / (
+        lat_nodes[c0_pos + 1] - lat_nodes[c0_pos]
     )
-    oh_lat = _tpu_step_diff_one_hot(phi, thresholds, phi.dtype)
-    dot_prec = jax_numpy_utils.resolve_dot_precision(
-        None, oh_lat, oh_lat, lhs_exact_in_bf16=True
-    )
-    # Round nodes to `phi.dtype` before computing denominators so the
-    # precomputed reciprocals match `phi - packed[..., i]` (partition of unity).
-    phi_ext_nodes = phi_extended.astype(phi.dtype).astype(np.float64)
-    cell_np = np.arange(c_min, c_max + 1, dtype=np.float64)
-    if order == 'linear':
-      lin_np = np.stack(
-          [phi_ext_nodes[:-1], 1.0 / np.diff(phi_ext_nodes), cell_np], axis=-1
-      )
-      packed = jnp.dot(
-          oh_lat, jnp.asarray(lin_np, dtype=phi.dtype), precision=dot_prec
-      )
-      frac = (phi - packed[..., 0]) * packed[..., 1]
-      lat_cell = jnp.rint(packed[..., 2]).astype(jnp.int32)
-      lat_indices = (lat_cell, lat_cell + 1)
-      lat_weights = (1.0 - frac, frac)
-      if include_linear_fractions:
-        alpha_lat = frac
-    else:
-      nodes_np = [phi_ext_nodes[a : a + n_starts] for a in range(4)]
-      inv_den_np = [
-          1.0 / math.prod(nodes_np[i] - nodes_np[j] for j in range(4) if j != i)
-          for i in range(4)
-      ]
-      cols_np = [*nodes_np, *inv_den_np, cell_np]
-      if include_linear_fractions:
-        cols_np.append(1.0 / (nodes_np[2] - nodes_np[1]))
-      cub_np = np.stack(cols_np, axis=-1)
-      packed = jnp.dot(
-          oh_lat, jnp.asarray(cub_np, dtype=phi.dtype), precision=dot_prec
-      )
-      d0 = phi - packed[..., 0]
-      d1 = phi - packed[..., 1]
-      d2 = phi - packed[..., 2]
-      d3 = phi - packed[..., 3]
-      lat_weights = (
-          d1 * d2 * d3 * packed[..., 4],
-          d0 * d2 * d3 * packed[..., 5],
-          d0 * d1 * d3 * packed[..., 6],
-          d0 * d1 * d2 * packed[..., 7],
-      )
-      lat_cell = jnp.rint(packed[..., 8]).astype(jnp.int32)
-      lat_indices = tuple(lat_cell + int(off) for off in offsets)
-      if include_linear_fractions:
-        alpha_lat = d1 * packed[..., 9]
-  else:
-    phi_ext_jax = jnp.asarray(phi_extended, dtype=phi.dtype)
-    lat_cell = _searchsorted_right_minus_one(phi_ext_jax, phi, is_tpu)
-    # Physical points always satisfy |φ| <= π/2, which keeps cubic stencils
-    # within the extended axis; clip for numerical safety only.
-    lat_cell = jnp.clip(lat_cell, c_min, c_max)
-    lat_indices = tuple(lat_cell + int(off) for off in offsets)
-    lat_nodes = tuple(phi_ext_jax[idx] for idx in lat_indices)
-    lat_weights = _lagrange_weights_tuple(phi, lat_nodes)
-    if include_linear_fractions:
-      c0_pos = c_min
-      alpha_lat = (phi - lat_nodes[c0_pos]) / (
-          lat_nodes[c0_pos + 1] - lat_nodes[c0_pos]
-      )
 
   return HorizontalStencil(
       lon_indices=lon_indices,
@@ -678,14 +681,6 @@ def cell_bounds_2d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
   return lo, hi
 
 
-def cell_bounds_3d(f_buf: jax.Array) -> tuple[jax.Array, jax.Array]:
-  """Bracketing-cell (min, max) of 2✕2✕2 on [C, L_buf, N_lon, N_lat_buf]."""
-  lo, hi = cell_bounds_2d(f_buf)
-  lo = jnp.minimum(lo[:, :-1, :, :], lo[:, 1:, :, :])
-  hi = jnp.maximum(hi[:, :-1, :, :], hi[:, 1:, :, :])
-  return lo, hi
-
-
 def _gather_2d_flat_index(stencil: _StackedHorizontalStencil) -> jax.Array:
   return (
       stencil.lon_index[..., :, jnp.newaxis] * stencil.extended_latitude_size
@@ -720,30 +715,28 @@ def _interpolate_horizontal_from_flat_index(
 
 
 def interpolate_2d_gather(
-    fields: jax.Array,
+    fields: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
     *,
     order: str,
     limiter: str | None,
-    max_lat_shift: int | None,
+    lat_bounds: tuple[Array, Array] | None = None,
 ) -> jnp.ndarray:
   """Gather-based 2-D interpolation of [C, nx, ny] at shared [*points].
 
-  Grid-aligned queries are clamped to the window of `max_lat_shift` (if not
-  None), exactly as the 'matmul' method clamps them.
+  `lat_bounds` optionally clamps the queries (see `lat_clamp_bounds`).
   """
-  lat_bounds = (
-      lat_clamp_bounds(grid, max_lat_shift, order, sin_lat.dtype)
-      if lon.shape == grid.nodal_shape and max_lat_shift is not None
-      else None
-  )
+  extended, first_row, _ = source_buffer(fields, grid)
   stencil = _stacked_horizontal_stencil(
       grid, lon, sin_lat, order, lat_bounds=lat_bounds
   )
+  (lat_index,) = _relative_to((stencil.lat_index,), first_row)
+  stencil = dataclasses.replace(
+      stencil, lat_index=lat_index, extended_latitude_size=extended.shape[-1]
+  )
   flat_index = _gather_2d_flat_index(stencil)
-  extended = extend_with_pole_halo(fields, grid)
   platform = target_platform(grid)
   return jax.vmap(
       lambda ext: _interpolate_horizontal_from_flat_index(
@@ -775,12 +768,98 @@ class VerticalStencil(NamedTuple):
   linear_fraction: jax.Array | None
 
 
+def vertical_cell_table(
+    sigma_nodes: jax.Array, vertical_order: Literal['linear', 'cubic']
+) -> jax.Array:
+  """Constants of the vertical stencil, one row per cell.
+
+  The columns are (lower node, 1 / cell width, cell index) for 'linear' and
+  (four nodes, four reciprocal Lagrange denominators, cell index, lower node,
+  1 / cell width) for 'cubic' order, whose stencil is shifted to stay on the
+  axis in the first and last cell.
+  """
+  num_levels = sigma_nodes.shape[0]
+  cell_f = jnp.arange(num_levels - 1, dtype=sigma_nodes.dtype)
+  inv_w = 1.0 / (sigma_nodes[1:] - sigma_nodes[:-1])
+  if vertical_order == 'linear':
+    return jnp.stack([sigma_nodes[:-1], inv_w, cell_f], axis=-1)
+  nodes_cols = [
+      jnp.concatenate(
+          [
+              sigma_nodes[a : a + 1],
+              sigma_nodes[a : num_levels - 3 + a],
+              sigma_nodes[num_levels - 4 + a : num_levels - 3 + a],
+          ],
+          axis=0,
+      )
+      for a in range(4)
+  ]
+  inv_denoms = [
+      1.0 / math.prod(nodes_cols[i] - nodes_cols[j] for j in range(4) if j != i)
+      for i in range(4)
+  ]
+  return jnp.stack(
+      [*nodes_cols, *inv_denoms, cell_f, sigma_nodes[:-1], inv_w], axis=-1
+  )
+
+
+def vertical_stencil_from_constants(
+    sigma: jax.Array,
+    packed: Sequence[jax.Array],
+    num_levels: int,
+    vertical_order: Literal['linear', 'cubic'],
+    include_linear_fractions: bool,
+) -> VerticalStencil:
+  """`vertical_stencil` from the `vertical_cell_table` rows of the queries."""
+  if vertical_order == 'linear':
+    fraction = (sigma - packed[0]) * packed[1]
+    level_cell = jnp.rint(packed[2]).astype(jnp.int32)
+    return VerticalStencil(
+        indices=(level_cell, level_cell + 1),
+        weights=(1.0 - fraction, fraction),
+        bracket_offset=jnp.zeros_like(level_cell),
+        cell=level_cell,
+        linear_fraction=fraction if include_linear_fractions else None,
+    )
+  d0 = sigma - packed[0]
+  d1 = sigma - packed[1]
+  d2 = sigma - packed[2]
+  d3 = sigma - packed[3]
+  cubic_weights = (
+      d1 * d2 * d3 * packed[4],
+      d0 * d2 * d3 * packed[5],
+      d0 * d1 * d3 * packed[6],
+      d0 * d1 * d2 * packed[7],
+  )
+  level_cell = jnp.rint(packed[8]).astype(jnp.int32)
+  start = jnp.clip(level_cell - 1, 0, num_levels - 4)
+  level_indices = tuple(start + a for a in range(4))
+  fraction = (sigma - packed[9]) * packed[10]
+  bracket_offset = level_cell - start
+  boundary_cell = (level_cell == 0) | (level_cell == num_levels - 2)
+  level_weights = tuple(
+      jnp.where(
+          boundary_cell,
+          jnp.where(bracket_offset == a, 1.0 - fraction, 0.0)
+          + jnp.where(bracket_offset + 1 == a, fraction, 0.0),
+          cubic_weights[a],
+      )
+      for a in range(4)
+  )
+  return VerticalStencil(
+      indices=level_indices,
+      weights=level_weights,
+      bracket_offset=bracket_offset,
+      cell=level_cell,
+      linear_fraction=fraction if include_linear_fractions else None,
+  )
+
+
 def vertical_stencil(
     sigma: Array,
     sigma_nodes: Array,
     vertical_order: Literal['linear', 'cubic'],
     *,
-    is_tpu: bool,
     include_linear_fractions: bool = False,
     sigma_bounds: tuple[Array, Array] | None = None,
 ) -> VerticalStencil:
@@ -790,7 +869,6 @@ def vertical_stencil(
   given, is the `(lo, hi)` σ clamp of the queries (from
   `level_clamp_bounds`, broadcastable against `sigma`, in `sigma.dtype`);
   it lies within the node range and is applied in place of that clip.
-  `is_tpu` selects the one-hot table lookup used on TPU (`targets_tpu`).
   """
   if vertical_order not in ('linear', 'cubic'):
     raise ValueError(f'unknown {vertical_order=}')
@@ -802,87 +880,7 @@ def vertical_stencil(
   else:
     # The window bounds lie within [sigma_nodes[0], sigma_nodes[-1]].
     sigma = jnp.clip(sigma, sigma_bounds[0], sigma_bounds[1])
-  if (
-      is_tpu
-      and (vertical_order == 'linear' or num_levels >= 4)
-      and num_levels <= ONE_HOT_LOOKUP_MAX_NODES
-  ):
-    n_cells = num_levels - 1
-    oh_cell = _tpu_step_diff_one_hot(sigma, sigma_nodes[1:-1], sigma.dtype)
-    cell_f = jnp.arange(n_cells, dtype=sigma.dtype)
-    inv_w = 1.0 / (sigma_nodes[1:] - sigma_nodes[:-1])
-    if vertical_order == 'linear':
-      lin_tbl = jnp.stack([sigma_nodes[:-1], inv_w, cell_f], axis=-1)
-      dot_prec = jax_numpy_utils.resolve_dot_precision(
-          None, oh_cell, lin_tbl, lhs_exact_in_bf16=True
-      )
-      packed = jnp.dot(oh_cell, lin_tbl, precision=dot_prec)
-      fraction = (sigma - packed[..., 0]) * packed[..., 1]
-      level_cell = jnp.rint(packed[..., 2]).astype(jnp.int32)
-      return VerticalStencil(
-          indices=(level_cell, level_cell + 1),
-          weights=(1.0 - fraction, fraction),
-          bracket_offset=jnp.zeros_like(level_cell),
-          cell=level_cell,
-          linear_fraction=fraction if include_linear_fractions else None,
-      )
-    nodes_cols = [
-        jnp.concatenate(
-            [
-                sigma_nodes[a : a + 1],
-                sigma_nodes[a : num_levels - 3 + a],
-                sigma_nodes[num_levels - 4 + a : num_levels - 3 + a],
-            ],
-            axis=0,
-        )
-        for a in range(4)
-    ]
-    inv_denoms = [
-        1.0
-        / math.prod(nodes_cols[i] - nodes_cols[j] for j in range(4) if j != i)
-        for i in range(4)
-    ]
-    cub_tbl = jnp.stack(
-        [*nodes_cols, *inv_denoms, cell_f, sigma_nodes[:-1], inv_w], axis=-1
-    )
-    dot_prec = jax_numpy_utils.resolve_dot_precision(
-        None, oh_cell, cub_tbl, lhs_exact_in_bf16=True
-    )
-    packed = jnp.dot(oh_cell, cub_tbl, precision=dot_prec)
-    d0 = sigma - packed[..., 0]
-    d1 = sigma - packed[..., 1]
-    d2 = sigma - packed[..., 2]
-    d3 = sigma - packed[..., 3]
-    cubic_weights = (
-        d1 * d2 * d3 * packed[..., 4],
-        d0 * d2 * d3 * packed[..., 5],
-        d0 * d1 * d3 * packed[..., 6],
-        d0 * d1 * d2 * packed[..., 7],
-    )
-    level_cell = jnp.rint(packed[..., 8]).astype(jnp.int32)
-    start = jnp.clip(level_cell - 1, 0, num_levels - 4)
-    level_indices = tuple(start + a for a in range(4))
-    fraction = (sigma - packed[..., 9]) * packed[..., 10]
-    bracket_offset = level_cell - start
-    boundary_cell = (level_cell == 0) | (level_cell == num_levels - 2)
-    level_weights = tuple(
-        jnp.where(
-            boundary_cell,
-            jnp.where(bracket_offset == a, 1.0 - fraction, 0.0)
-            + jnp.where(bracket_offset + 1 == a, fraction, 0.0),
-            cubic_weights[a],
-        )
-        for a in range(4)
-    )
-    return VerticalStencil(
-        indices=level_indices,
-        weights=level_weights,
-        bracket_offset=bracket_offset,
-        cell=level_cell,
-        linear_fraction=fraction if include_linear_fractions else None,
-    )
-
-  level_cell = _searchsorted_right_minus_one(sigma_nodes, sigma, is_tpu)
+  level_cell = _searchsorted_right_minus_one(sigma_nodes, sigma)
   level_cell = jnp.clip(level_cell, 0, num_levels - 2)
   below = sigma_nodes[level_cell]
   above = sigma_nodes[level_cell + 1]
@@ -919,8 +917,551 @@ def vertical_stencil(
   )
 
 
+class _BoxWeights(NamedTuple):
+  """Interpolation weights of the queries, one array per stencil point.
+
+  The linear weights, of the two points of the bracketing cell, are None unless
+  the trilinear values are requested. `level_linear` has one entry per level of
+  the stencil, zero outside the bracketing cell.
+  """
+
+  level: tuple[jax.Array, ...]
+  lon: tuple[jax.Array, ...]
+  lat: tuple[jax.Array, ...]
+  level_linear: tuple[jax.Array, ...] | None
+  lon_linear: tuple[jax.Array, ...] | None
+  lat_linear: tuple[jax.Array, ...] | None
+
+
+class _Box(NamedTuple):
+  """Position in the flat source array of the stencil points of the queries.
+
+  The index of a point is `(level + a) * stride + lon[b] + lat[c]`. `lon[b]` is
+  `((column + b) % num_lon) * rows`, and `lat[c]` is `lat[0] + c`. All points
+  are inside of the array, unless it has fewer levels than the stencil.
+  """
+
+  level: jax.Array
+  lon: tuple[jax.Array, ...]
+  lat: tuple[jax.Array, ...]
+  bracket_offset: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class _GatherSpec:
+  """Static description of a gather interpolation.
+
+  Attributes:
+    num_channels: number of channels C.
+    stride: number of points of a level in the flat source array.
+    rows: number of latitudes in the source array, including the halo.
+    limited_start: first limited channel, or C.
+    trilinear_start: first channel with a trilinear companion, or C.
+    cell_start: offset of the bracketing cell in the horizontal stencil.
+  """
+
+  num_channels: int
+  stride: int
+  rows: int
+  limited_start: int
+  trilinear_start: int
+  cell_start: int
+
+
+def _box_loop(spec, values, box, weights, d_weights, reference):
+  """Reads the stencil points level by level and accumulates everything needed.
+
+  Args:
+    spec: static description.
+    values: [points, C] source values.
+    box: position of the stencils.
+    weights: interpolation weights.
+    d_weights: derivatives of the weights with respect to the longitude,
+      sin(latitude) and level coordinate of the queries (each weight depends on
+      one of the three), or None if no derivatives are needed.
+    reference: [levels] shift of the limiter bounds, or None.
+
+  Returns:
+    Dictionary with 'raw' [*queries, C] and, where applicable, 'tri' (trilinear
+    values), 'lo' and 'hi' (limiter bounds), 'd_raw' and 'd_tri' (derivatives
+    with respect to the three coordinates), 'i_lo' and 'i_hi' (index in `values`
+    of the point at which the bound is attained).
+  """
+  has_lim = spec.limited_start < spec.num_channels
+  has_tri = spec.trilinear_start < spec.num_channels
+  with_grad = d_weights is not None
+  expand = lambda ws: [w[..., jnp.newaxis] for w in ws]
+  w_lon, w_lat = expand(weights.lon), expand(weights.lat)
+  if with_grad:
+    d_lon, d_lat = expand(d_weights.lon), expand(d_weights.lat)
+  cell = (spec.cell_start, spec.cell_start + 1)
+
+  def contract(rows, w_lon, w_lat, d_lon, d_lat):
+    """Horizontal sums of `rows[b][c]`: value and derivatives, if any."""
+    value = d_x = d_y = 0.0
+    for b, row in enumerate(rows):
+      in_lat = sum(v * w for v, w in zip(row, w_lat))
+      value = value + in_lat * w_lon[b]
+      if with_grad:
+        d_x = d_x + in_lat * d_lon[b]
+        d_y = d_y + sum(v * w for v, w in zip(row, d_lat)) * w_lon[b]
+    return value, d_x, d_y
+
+  def add_level(carry, inputs):
+    a, w_level, d_level, w_linear, d_linear = inputs
+    level = box.level + a
+    out = dict(carry)
+    rows, indices = [], []
+    for column in box.lon:
+      indices.append([level * spec.stride + column + row for row in box.lat])
+      rows.append(
+          [jnp.take(values, i, axis=0, mode='clip') for i in indices[-1]]
+      )
+
+    def add(name, rows, w_level, d_level, *horizontal):
+      value, d_x, d_y = contract(rows, *horizontal)
+      w_level = w_level[..., jnp.newaxis]
+      out[name] = carry[name] + value * w_level
+      if with_grad:
+        d_x0, d_y0, d_z0 = carry['d_' + name]
+        out['d_' + name] = (
+            d_x0 + d_x * w_level,
+            d_y0 + d_y * w_level,
+            d_z0 + value * d_level[..., jnp.newaxis],
+        )
+
+    derivatives = (d_lon, d_lat) if with_grad else (None, None)
+    add('raw', rows, w_level, d_level, w_lon, w_lat, *derivatives)
+    corners = [rows[b][c] for b in cell for c in cell]
+    if has_tri:
+      tri = [v[..., spec.trilinear_start :] for v in corners]
+      derivatives = (
+          (expand(d_weights.lon_linear), expand(d_weights.lat_linear))
+          if with_grad
+          else (None, None)
+      )
+      add(
+          'tri',
+          [tri[:2], tri[2:]],
+          w_linear,
+          d_linear,
+          expand(weights.lon_linear),
+          expand(weights.lat_linear),
+          *derivatives,
+      )
+    if has_lim:
+      corners = [v[..., spec.limited_start :] for v in corners]
+      in_cell = (a == box.bracket_offset) | (a == box.bracket_offset + 1)
+      in_cell = in_cell[..., jnp.newaxis]
+      shift = 0.0
+      if reference is not None:
+        shift = reference[level][..., jnp.newaxis]
+      if not with_grad:
+        lo = functools.reduce(jnp.minimum, corners) + shift
+        hi = functools.reduce(jnp.maximum, corners) + shift
+        old_lo, old_hi = carry['lo'], carry['hi']
+        out['lo'] = jnp.where(in_cell, jnp.minimum(old_lo, lo), old_lo)
+        out['hi'] = jnp.where(in_cell, jnp.maximum(old_hi, hi), old_hi)
+      else:
+        points = [indices[b][c][..., jnp.newaxis] for b in cell for c in cell]
+        for name, better in (('lo', jnp.less), ('hi', jnp.greater)):
+          best, at = carry[name], carry['i_' + name]
+          for v, i in zip(corners, points):
+            replace = in_cell & better(v + shift, best)
+            best = jnp.where(replace, v + shift, best)
+            at = jnp.where(replace, i, at)
+          out[name], out['i_' + name] = best, at
+    return out, None
+
+  shape = box.level.shape
+  c = spec.num_channels
+  num_levels = len(weights.level)
+  dtype = jnp.result_type(values, *weights.level, *weights.lon, *weights.lat)
+  init = {'raw': jnp.zeros((*shape, c), dtype)}
+  if has_tri:
+    init['tri'] = jnp.zeros((*shape, c - spec.trilinear_start), dtype)
+  if with_grad:
+    init.update({'d_' + k: (jnp.zeros_like(v),) * 3 for k, v in init.items()})
+  if has_lim:
+    bound_shape = (*shape, c - spec.limited_start)
+    bound_dtype = values.dtype
+    if reference is not None:
+      bound_dtype = jnp.result_type(values, reference)
+    init['lo'] = jnp.full(bound_shape, jnp.inf, bound_dtype)
+    init['hi'] = jnp.full(bound_shape, -jnp.inf, bound_dtype)
+    if with_grad:
+      init['i_lo'] = init['i_hi'] = jnp.zeros(bound_shape, jnp.int32)
+  stack = lambda ws: None if ws is None else jnp.stack(ws)
+  inputs = (
+      jnp.arange(num_levels, dtype=jnp.int32),
+      stack(weights.level),
+      stack(d_weights.level) if with_grad else None,
+      stack(weights.level_linear),
+      stack(d_weights.level_linear) if with_grad else None,
+  )
+  return lax.scan(add_level, init, inputs)[0]
+
+
+def _direct_sums(spec, values, box, weights):
+  """The weighted sums over the stencil, as a linear function of `values`.
+
+  All points of a level are read by one gather, whose transpose is one scatter,
+  also with trilinear values. The checkpoint makes the transpose recompute the
+  indices of each level, which would take more memory than anything else.
+
+  Returns:
+    'raw' and, where applicable, 'tri' values as in `_box_loop`.
+  """
+  has_tri = spec.trilinear_start < spec.num_channels
+  cell = slice(spec.cell_start, spec.cell_start + 2)
+
+  def outer(op, xs, ys):
+    return jnp.stack([jnp.stack([op(x, y) for y in ys]) for x in xs])
+
+  # Computing these once is faster than in the scatter, for every channel.
+  index = outer(jnp.add, box.lon, box.lat)
+  weight = outer(jnp.multiply, weights.lon, weights.lat)
+  if has_tri:
+    weight_linear = outer(jnp.multiply, weights.lon_linear, weights.lat_linear)
+
+  def weighted_sum(taken, weight, w_level):
+    total = (taken * weight[..., jnp.newaxis]).sum(axis=(0, 1))
+    return total * w_level[..., jnp.newaxis]
+
+  @functools.partial(jax.checkpoint, prevent_cse=False)
+  def add_level(total, inputs):
+    a, w_level, w_linear = inputs
+    points = (box.level + a) * spec.stride + index
+    taken = jnp.take(values, points, axis=0, mode='clip')
+    out = {'raw': total['raw'] + weighted_sum(taken, weight, w_level)}
+    if has_tri:
+      corners = taken[cell, cell, ..., spec.trilinear_start :]
+      out['tri'] = total['tri'] + weighted_sum(corners, weight_linear, w_linear)
+    return out, None
+
+  dtype = jnp.result_type(values, *weights.level, *weights.lon, *weights.lat)
+  shape = box.level.shape
+  init = {'raw': jnp.zeros((*shape, spec.num_channels), dtype)}
+  w_linear = None
+  if has_tri:
+    num_trilinear = spec.num_channels - spec.trilinear_start
+    init['tri'] = jnp.zeros((*shape, num_trilinear), dtype)
+    w_linear = jnp.stack(weights.level_linear)
+  steps = jnp.arange(len(weights.level), dtype=jnp.int32)
+  inputs = (steps, jnp.stack(weights.level), w_linear)
+  return lax.scan(add_level, init, inputs)[0]
+
+
+# Parts of the queries, each scattered or skipped as a whole. With more parts,
+# fewer places are unused, but each scatter also has a fixed cost.
+_NUM_SCATTER_PARTS = 4
+
+
+@jax.custom_batching.custom_vmap
+def _batch_max(x):
+  """Identity, or the maximum over the batch with `vmap`."""
+  return x
+
+
+@_batch_max.def_vmap
+def _batch_max_vmap(axis_size, in_batched, x):
+  del axis_size, in_batched
+  return _batch_max(jnp.max(x, axis=0)), False
+
+
+def _transpose_sums(spec, num_points, box, weights, sums):
+  """The transpose of `_direct_sums`, with few scatters.
+
+  On GPU, adding to all points of each stencil with scatters is several times
+  slower than reading them. So each point is owned by one of the queries whose
+  stencil starts there, if any. For these queries (about 80% of them in a
+  30-minute step from ERA5 at T126), each point reads what is added to it from
+  the owners of the points at fixed offsets. The remaining queries are packed
+  into `_NUM_SCATTER_PARTS` parts, and those that are not empty use scatters.
+
+  Args:
+    spec: static description.
+    num_points: size of the source array.
+    box: position of the stencils.
+    weights: interpolation weights.
+    sums: 'raw' and, where applicable, 'tri' values.
+
+  Returns:
+    [points, C] values.
+  """
+  num_queries = box.level.size
+  direct = lambda x, *args: _direct_sums(spec, x, *args)
+  values = jnp.zeros((num_points, spec.num_channels), sums['raw'].dtype)
+  if (
+      2 * num_queries < num_points  # too few for reading at all points to pay
+      or num_points < len(weights.level) * spec.stride  # stencils do not fit
+  ):
+    transpose = jax.linear_transpose(lambda x: direct(x, box, weights), values)
+    return transpose(sums)[0]
+
+  first = box.level * spec.stride + box.lon[0] + box.lat[0]
+  query = jnp.arange(num_queries, dtype=first.dtype)
+  owner = jnp.full(num_points, num_queries, first.dtype).at[first].min(query)
+  is_owner = owner[first] == query
+
+  by_point = lambda x: jnp.take(x, owner, axis=0, mode='fill', fill_value=0)
+  owned_sums, w = jax.tree.map(by_point, (sums, weights))
+  point = jnp.arange(num_points, dtype=first.dtype)
+  level, in_level = jnp.divmod(point, spec.stride)
+  column, row = jnp.divmod(in_level, spec.rows)
+
+  def level_sum(name, a, w_level, w_lon, w_lat, start):
+    """Sum over the stencils of which each point is part."""
+    total = 0.0
+    for b, x in enumerate(w_lon, start):
+      for c, y in enumerate(w_lat, start):
+        # Longitudes are periodic.
+        at = point - a * spec.stride - b * spec.rows - c
+        at = jnp.where(column < b, at + spec.stride, at)
+        weight = jnp.where((level >= a) & (row >= c), (x * y * w_level)[at], 0)
+        total = total + owned_sums[name][at] * weight[:, jnp.newaxis]
+    return total
+
+  def add_level(values, inputs):
+    a, w_level, w_linear = inputs
+    values = values + level_sum('raw', a, w_level, w.lon, w.lat, 0)
+    if 'tri' in sums:
+      tri = level_sum(
+          'tri', a, w_linear, w.lon_linear, w.lat_linear, spec.cell_start
+      )
+      values = values.at[:, spec.trilinear_start :].add(tri)
+    return values, None
+
+  steps = jnp.arange(len(w.level), dtype=first.dtype)
+  w_linear = jnp.stack(w.level_linear) if 'tri' in sums else None
+  values, _ = lax.scan(add_level, values, (steps, jnp.stack(w.level), w_linear))
+
+  part_size = -(-num_queries // _NUM_SCATTER_PARTS)
+  end = _NUM_SCATTER_PARTS * part_size
+  position = jnp.where(is_owner, end, jnp.cumsum(~is_owner) - 1)
+  others = jnp.full(end, num_queries, first.dtype)
+  others = others.at[position].set(query, mode='drop')
+  # With a predicate that depends on the batch, all parts would be computed.
+  num_others = _batch_max(num_queries - jnp.sum(is_owner))
+
+  def add_part(values, inputs):
+    start, part = inputs
+
+    def add(values):
+      # Unused places add zeros. They get the stencils of different queries,
+      # because GPUs are very slow at adding to the same point many times.
+      place = start + jnp.arange(part_size, dtype=part.dtype)
+      index = jnp.where(part < num_queries, part, place)
+      part_box, part_weights = jax.tree.map(
+          lambda x: jnp.take(x, index, axis=0, mode='clip'), (box, weights)
+      )
+      part_sums = jax.tree.map(
+          lambda x: jnp.take(x, part, axis=0, mode='fill', fill_value=0), sums
+      )
+      transpose = jax.linear_transpose(
+          lambda x: direct(x, part_box, part_weights), values
+      )
+      return values + transpose(part_sums)[0]
+
+    return lax.cond(start < num_others, add, lambda x: x, values), None
+
+  starts = jnp.arange(0, end, part_size, dtype=first.dtype)
+  parts = others.reshape(_NUM_SCATTER_PARTS, part_size)
+  return lax.scan(add_part, values, (starts, parts))[0]
+
+
+def _linear_call(fun, fun_transpose, x):
+  """`fun(x)` for a linear `fun`, with `fun_transpose` as its transpose.
+
+  Like `jax.custom_derivatives.linear_call`, which supports neither `vmap` nor
+  derivatives with respect to other arrays that the functions depend on. Here,
+  both functions can close over such arrays.
+
+  The only transformation of JAX that sets the transpose of a linear map and
+  supports both is `custom_linear_solve`, so this solves the trivial equations
+  `x = b, y - fun(x) = 0`. Both unknowns are in one array, because JAX before
+  0.12.1 fails if only one of them has a tangent.
+
+  Args:
+    fun: linear function of an array.
+    fun_transpose: its transpose.
+    x: the argument, with the dtype of the result.
+
+  Returns:
+    The array `fun(x)`.
+  """
+  y_shape = jax.eval_shape(fun, x).shape
+
+  def join(x, y):
+    return jnp.concatenate([x.ravel(), y.ravel()])
+
+  def split(xy):
+    return xy[: x.size].reshape(x.shape), xy[x.size :].reshape(y_shape)
+
+  def equations(xy):
+    x, y = split(xy)
+    return join(x, y - fun(x))
+
+  def solve(_, b):
+    x, y = split(b)
+    return join(x, y + fun(x))
+
+  def transpose_solve(_, b):
+    x, y = split(b)
+    return join(x + fun_transpose(y), y)
+
+  b = jnp.pad(x.ravel(), (0, math.prod(y_shape)))
+  xy = lax.custom_linear_solve(equations, b, solve, transpose_solve)
+  return split(xy)[1]
+
+
+def _box_sums(spec, values, box, weights):
+  """`_direct_sums`, with `_transpose_sums` as its transpose."""
+  num_channels = spec.num_channels
+
+  def direct(values):
+    sums = _direct_sums(spec, values, box, weights)
+    names = ('raw', 'tri')[: len(sums)]
+    return jnp.concatenate([sums[name] for name in names], axis=1)
+
+  def as_dict(sums):
+    result = {'raw': sums[:, :num_channels]}
+    if sums.shape[1] > num_channels:
+      result['tri'] = sums[:, num_channels:]
+    return result
+
+  def transpose(sums):
+    return _transpose_sums(
+        spec, values.shape[0], box, weights, as_dict(sums)
+    )
+
+  values = values.astype(jax.eval_shape(direct, values).dtype)
+  return as_dict(_linear_call(direct, transpose, values))
+
+
+def _interpolate_box(spec, stencil, values, coordinates, axes, reference):
+  """Interpolates flat `values`, with a derivative that is cheap to transpose.
+
+  Args:
+    spec: static description.
+    stencil: function from `(coordinates, axes)` to `(box, weights)`. It must
+      not close over traced values.
+    values: [points, C] source values.
+    coordinates: [queries] longitude, sin(latitude) and level coordinate.
+    axes: other arrays the stencil depends on. They can be differentiated too,
+      but at the full cost of differentiating the gathers.
+    reference: [levels] shift of the limiter bounds, or None.
+
+  Returns:
+    [queries, C] interpolated (and limited) values, and the trilinear values
+    of the channels from `spec.trilinear_start` on (None if there are none).
+  """
+  limited = slice(spec.limited_start, None)
+  has_lim = spec.limited_start < spec.num_channels
+
+  def shift_at_query(weights, box, reference):
+    return sum(
+        w * reference[box.level + a] for a, w in enumerate(weights.level)
+    )[..., jnp.newaxis]
+
+  def limit(sums, shift):
+    """Applies the limiter; also returns which bounds are active."""
+    raw = sums['raw']
+    if not has_lim:
+      return raw, None, None
+    shifted = raw[..., limited] + shift
+    clipped = jnp.clip(shifted, sums['lo'], sums['hi']) - shift
+    out = (
+        clipped
+        if spec.limited_start == 0
+        else jnp.concatenate([raw[..., : spec.limited_start], clipped], axis=-1)
+    )
+    return out, shifted < sums['lo'], shifted > sums['hi']
+
+  def interpolate(values, coordinates, axes, reference):
+    box, weights = stencil(coordinates, axes)
+    sums = _box_loop(spec, values, box, weights, None, reference)
+    shift = 0.0
+    if has_lim and reference is not None:
+      shift = shift_at_query(weights, box, reference)
+    return limit(sums, shift)[0], sums.get('tri')
+
+  def interpolate_jvp(primals, tangents):
+    values, coordinates, axes, reference = primals
+    is_zero = lambda t: isinstance(t, jax.custom_derivatives.SymbolicZero)
+    tree_map = functools.partial(jax.tree_util.tree_map, is_leaf=is_zero)
+    axes_are_constant = all(
+        map(is_zero, jax.tree_util.tree_leaves(tangents[2], is_leaf=is_zero))
+    )
+    zeros = lambda t: (np if t.dtype == jax.dtypes.float0 else jnp).zeros(
+        t.shape, t.dtype
+    )
+    d_values, d_coordinates, d_axes, d_reference = tree_map(
+        lambda t: zeros(t) if is_zero(t) else t, tangents
+    )
+    # Each weight depends on one coordinate only.
+    (box, weights), (_, d_weights) = jax.jvp(
+        lambda coordinates: stencil(coordinates, axes),
+        (coordinates,),
+        (tuple(map(jnp.ones_like, coordinates)),),
+    )
+    sums = _box_loop(spec, values, box, weights, d_weights, reference)
+    shift = 0.0
+    if has_lim and reference is not None:
+      shift = shift_at_query(weights, box, reference)
+    out, below, above = limit(sums, shift)
+    d_coordinates = [d[:, jnp.newaxis] for d in d_coordinates]
+    d_sums = _box_sums(spec, d_values, box, weights)
+    for name in d_sums:
+      d_sums[name] = d_sums[name] + sum(
+          d * s for d, s in zip(d_coordinates, sums['d_' + name])
+      )
+    d_out = d_sums['raw']
+    if has_lim:
+      # Where a bound is active, the result follows the value it is taken from.
+      active = below | above
+      at = jnp.where(below, sums['i_lo'], sums['i_hi'])
+      channel = jnp.arange(at.shape[-1], dtype=at.dtype)
+      d_bound = d_values[:, limited][at, channel]
+      if reference is not None:
+        d_shift = d_coordinates[2] * shift_at_query(d_weights, box, reference)
+        d_shift = d_shift + shift_at_query(weights, box, d_reference)
+        d_bound = d_bound + d_reference[at // spec.stride] - d_shift
+      d_limited = jnp.where(active, d_bound, d_out[..., limited])
+      d_out = jnp.concatenate(
+          [d_out[..., : spec.limited_start], d_limited], axis=-1
+      )
+    primal_out = out, sums.get('tri')
+    tangent_out = d_out, d_sums.get('tri')
+    if not axes_are_constant:
+      _, from_axes = jax.jvp(
+          lambda axes: interpolate(values, coordinates, axes, reference),
+          (axes,),
+          (d_axes,),
+      )
+      tangent_out = tree_map(jnp.add, tangent_out, from_axes)
+    return primal_out, tree_map(
+        lambda t, p: t.astype(p.dtype), tangent_out, primal_out
+    )
+
+  function = jax.custom_jvp(interpolate)
+  function.defjvp(interpolate_jvp, symbolic_zeros=True)
+  return function(values, coordinates, axes, reference)
+
+
+def _flatten_queries(tree, shape: tuple[int, ...]):
+  """Broadcasts the arrays of `tree` to `shape` and flattens them.
+
+  The stencils are computed from flat queries because XLA:GPU otherwise
+  transposes each of their indices and weights. In JAX 0.12 it also transposes
+  everything that a loop over the stencil reads, which makes the interpolation
+  several times slower.
+  """
+  return jax.tree.map(lambda x: jnp.broadcast_to(x, shape).ravel(), tree)
+
+
 def interpolate_3d_gather(
-    fields_4d: jax.Array,
+    fields_4d: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
@@ -944,259 +1485,110 @@ def interpolate_3d_gather(
   or value tensors, and extracts both quasi-monotone cell bounds and optional
   trilinear values (`trilinear_channel_start`) from the already-gathered
   interior `2x2x2` corners with zero extra gathers. `lat_bounds` and
-  `sigma_bounds` optionally clamp the queries (see `window_clamp_bounds_3d`);
+  `sigma_bounds` optionally clamp the queries (see `lat_clamp_bounds` and
+  `level_clamp_bounds`);
   all outputs then belong to the clamped queries.
+
+  Derivatives do not keep the values read: a custom JVP computes the derivatives
+  with respect to the queries in the same pass, and reverse mode
+  mostly avoids scatters (see `_transpose_sums`). Where
+  the limiter is active, the derivative is that of the bound; if several points
+  attain it, that of the first.
 
   Returns `(values, trilinear)`: the interpolated channels, [C, *queries], and
   the trilinear values of the channels from `trilinear_channel_start` on
   (None if `trilinear_channel_start` is None).
   """
-  c_total = fields_4d.shape[0]
-  eff_lim_start = (
-      min(c_total, max(0, limited_channel_start))
-      if limiter is not None
-      else c_total
-  )
-  has_lim = limiter is not None and eff_lim_start < c_total
+  extended, first_row, first_level = source_buffer(fields_4d, grid)
+  c_total, num_levels, _, rows = extended.shape
+  has_lim = limiter is not None and max(0, limited_channel_start) < c_total
   if has_lim and limiter != 'quasi_monotone':
     raise ValueError(f'unimplemented interpolation {limiter=}')
-
   need_tri = trilinear_channel_start is not None
-  eff_tri_start = (
+  is_linear = order == 'linear' and vertical_order == 'linear'
+  tri_start = (
       min(c_total, max(0, trilinear_channel_start)) if need_tri else c_total
   )
-  c_tri = c_total - eff_tri_start
-  reuse_raw_for_tri = (
-      need_tri and order == 'linear' and vertical_order == 'linear'
-  )
-  need_tri_box = need_tri and c_tri > 0 and not reuse_raw_for_tri
+  has_tri = tri_start < c_total and not (is_linear and not has_lim)
 
-  h_stencil = horizontal_stencil(
-      grid,
-      lon,
-      sin_lat,
-      order,
-      include_linear_fractions=need_tri_box,
-      lat_bounds=lat_bounds,
-  )
-  lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
-  lat_idx, lat_w = h_stencil.lat_indices, h_stencil.lat_weights
-  ext_size = h_stencil.extended_latitude_size
-  a_lon, a_lat = h_stencil.linear_fractions or (None, None)
-  lvl_idx, lvl_w, b_off, _, f_lvl = vertical_stencil(
-      sigma,
-      jnp.asarray(sigma_nodes),
-      vertical_order,
-      is_tpu=targets_tpu(grid),
-      include_linear_fractions=need_tri_box,
-      sigma_bounds=sigma_bounds,
-  )
-
-  extended = extend_with_pole_halo(fields_4d, grid)
-  dtype = extended.dtype
-  ext_c = jnp.moveaxis(extended, 0, -1).reshape(-1, c_total)
-  n_lon = grid.longitude_nodes
-  q_shape = lon.shape
-
-  ref_levels = None
-  ref_at_dep = None
-  if has_lim and limiter_bound_reference is not None:
-    ref_arr = jnp.asarray(limiter_bound_reference, dtype=dtype)
-    ref_centered = ref_arr - jnp.mean(ref_arr)
-    ref_levels = [ref_centered[zi][..., jnp.newaxis] for zi in lvl_idx]
-    ref_at_dep = sum(
-        lw_a * ref_centered[zi] for zi, lw_a in zip(lvl_idx, lvl_w)
-    )[..., jnp.newaxis]
-
-  s_lvl = len(lvl_idx)
-  s_lon = len(lon_idx)
-  s_lat = len(lat_idx)
-  c_cell0 = 0 if order == 'linear' else 1
-  need_box = has_lim or need_tri_box
-  box_start = (
-      min(
-          eff_lim_start if has_lim else c_total,
-          eff_tri_start if need_tri_box else c_total,
+  def stencil(coordinates, axes):
+    lon, sin_lat, sigma = coordinates
+    nodes, lat_bounds, sigma_bounds, first_row, first_level = axes
+    horizontal = horizontal_stencil(
+        grid,
+        lon,
+        sin_lat,
+        order,
+        include_linear_fractions=has_tri,
+        lat_bounds=lat_bounds,
+    )
+    vertical = vertical_stencil(
+        sigma,
+        nodes,
+        vertical_order,
+        include_linear_fractions=has_tri,
+        sigma_bounds=sigma_bounds,
+    )
+    box = _Box(
+        level=_relative_to(vertical.indices[:1], first_level)[0],
+        lon=tuple(i * rows for i in horizontal.lon_indices),
+        lat=_relative_to(horizontal.lat_indices, first_row),
+        bracket_offset=vertical.bracket_offset,
+    )
+    linear = (None, None, None)
+    if has_tri:
+      pair = lambda fraction: (1.0 - fraction, fraction)
+      lower, upper = pair(vertical.linear_fraction)
+      offset = vertical.bracket_offset
+      linear = (
+          tuple(
+              jnp.where(offset == a, lower, 0.0)
+              + jnp.where(offset + 1 == a, upper, 0.0)
+              for a in range(len(vertical.indices))
+          ),
+          *map(pair, horizontal.linear_fractions),
       )
-      if need_box
-      else c_total
+    weights = _BoxWeights(
+        vertical.weights,
+        horizontal.lon_weights,
+        horizontal.lat_weights,
+        *linear,
+    )
+    return box, weights
+
+  spec = _GatherSpec(
+      num_channels=c_total,
+      stride=extended.shape[-2] * rows,
+      rows=rows,
+      limited_start=max(0, limited_channel_start) if has_lim else c_total,
+      trilinear_start=tri_start if has_tri else c_total,
+      cell_start=0 if order == 'linear' else 1,
   )
-  lim_rel = eff_lim_start - box_start
-  tri_rel = eff_tri_start - box_start
-  c_lim = c_total - eff_lim_start
-
-  stride_z = n_lon * ext_size
-  x_base = [xi * ext_size for xi in lon_idx]
-  lat_w_exp = [w[..., jnp.newaxis] for w in lat_w]
-  lon_w_exp = [w[..., jnp.newaxis] for w in lon_w]
-  if need_tri_box:
-    w_xl0 = (1.0 - a_lon)[..., jnp.newaxis]
-    w_xl1 = a_lon[..., jnp.newaxis]
-    w_yl0 = (1.0 - a_lat)[..., jnp.newaxis]
-    w_yl1 = a_lat[..., jnp.newaxis]
-
-  def _eval_level(za, ref_a):
-    acc_x = 0.0
-    cell_rows = []
-    for bi in range(s_lon):
-      zxb = za + x_base[bi]
-      acc_y = 0.0
-      row_c = []
-      in_b = need_box and bi in (c_cell0, c_cell0 + 1)
-      for ci in range(s_lat):
-        v_abc = jnp.take(ext_c, zxb + lat_idx[ci], axis=0, mode='clip')
-        acc_y = acc_y + v_abc * lat_w_exp[ci]
-        if in_b and ci in (c_cell0, c_cell0 + 1):
-          row_c.append(v_abc[..., box_start:])
-      acc_x = acc_x + acc_y * lon_w_exp[bi]
-      if in_b:
-        cell_rows.append(row_c)
-
-    lo_a = hi_a = tri_a = None
-    if need_box:
-      c00, c01 = cell_rows[0]
-      c10, c11 = cell_rows[1]
-      if has_lim:
-        l00, l01 = c00[..., lim_rel:], c01[..., lim_rel:]
-        l10, l11 = c10[..., lim_rel:], c11[..., lim_rel:]
-        lo_a = jnp.minimum(jnp.minimum(l00, l01), jnp.minimum(l10, l11))
-        hi_a = jnp.maximum(jnp.maximum(l00, l01), jnp.maximum(l10, l11))
-        if ref_a is not None:
-          lo_a = lo_a + ref_a
-          hi_a = hi_a + ref_a
-      if need_tri_box:
-        t00, t01 = c00[..., tri_rel:], c01[..., tri_rel:]
-        t10, t11 = c10[..., tri_rel:], c11[..., tri_rel:]
-        t0 = t00 * w_yl0 + t01 * w_yl1
-        t1 = t10 * w_yl0 + t11 * w_yl1
-        tri_a = t0 * w_xl0 + t1 * w_xl1
-    return acc_x, lo_a, hi_a, tri_a
-
-  if s_lvl * s_lon * s_lat <= 32:
-    acc_z = 0.0
-    lo_list = []
-    hi_list = []
-    tri_list = []
-    for a in range(s_lvl):
-      ref_a = ref_levels[a] if ref_levels is not None else None
-      acc_x, lo_a, hi_a, tri_a = _eval_level(lvl_idx[a] * stride_z, ref_a)
-      acc_z = acc_z + acc_x * lvl_w[a][..., jnp.newaxis]
-      if has_lim:
-        lo_list.append(lo_a)
-        hi_list.append(hi_a)
-      if need_tri_box:
-        tri_list.append(tri_a)
-    if s_lvl == 2:
-      if has_lim:
-        lo = jnp.minimum(lo_list[0], lo_list[1])
-        hi = jnp.maximum(hi_list[0], hi_list[1])
-      if need_tri_box:
-        tri = (
-            tri_list[0] * (1.0 - f_lvl)[..., jnp.newaxis]
-            + tri_list[1] * f_lvl[..., jnp.newaxis]
-        )
-    else:
-      is0 = (b_off == 0)[..., jnp.newaxis]
-      is1 = (b_off == 1)[..., jnp.newaxis]
-      if has_lim:
-        lo0 = jnp.where(is0, lo_list[0], jnp.where(is1, lo_list[1], lo_list[2]))
-        lo1 = jnp.where(is0, lo_list[1], jnp.where(is1, lo_list[2], lo_list[3]))
-        hi0 = jnp.where(is0, hi_list[0], jnp.where(is1, hi_list[1], hi_list[2]))
-        hi1 = jnp.where(is0, hi_list[1], jnp.where(is1, hi_list[2], hi_list[3]))
-        lo = jnp.minimum(lo0, lo1)
-        hi = jnp.maximum(hi0, hi1)
-      if need_tri_box:
-        tr0 = jnp.where(
-            is0, tri_list[0], jnp.where(is1, tri_list[1], tri_list[2])
-        )
-        tr1 = jnp.where(
-            is0, tri_list[1], jnp.where(is1, tri_list[2], tri_list[3])
-        )
-        tri = (
-            tr0 * (1.0 - f_lvl)[..., jnp.newaxis]
-            + tr1 * f_lvl[..., jnp.newaxis]
-        )
-  else:
-    z_stack = jnp.stack([zi * stride_z for zi in lvl_idx], axis=0)
-    lw_stack = jnp.stack(lvl_w, axis=0)[..., jnp.newaxis]
-    ref_stack = (
-        jnp.stack(ref_levels, axis=0) if ref_levels is not None else None
-    )
-
-    def _scan_level(carry, x_a):
-      acc_cur, lo_cur, hi_cur, tri_cur = carry
-      a, za, lw_a, ref_a = x_a
-      acc_x, lo_a, hi_a, tri_a = _eval_level(za, ref_a)
-      acc_cur = acc_cur + acc_x * lw_a
-      if has_lim:
-        is_first = (a == b_off)[..., jnp.newaxis]
-        is_second = (a == b_off + 1)[..., jnp.newaxis]
-        lo_cur = jnp.where(
-            is_first,
-            lo_a,
-            jnp.where(is_second, jnp.minimum(lo_cur, lo_a), lo_cur),
-        )
-        hi_cur = jnp.where(
-            is_first,
-            hi_a,
-            jnp.where(is_second, jnp.maximum(hi_cur, hi_a), hi_cur),
-        )
-      if need_tri_box:
-        w_tri_a = jnp.where(
-            a == b_off,
-            1 - f_lvl,
-            jnp.where(a == b_off + 1, f_lvl, jnp.zeros_like(f_lvl)),
-        )[..., jnp.newaxis]
-        tri_cur = tri_cur + tri_a * w_tri_a
-      return (acc_cur, lo_cur, hi_cur, tri_cur), None
-
-    acc_dtype = jnp.result_type(dtype, lon_w[0], lat_w[0], lvl_w[0])
-    lo_dtype = (
-        jnp.result_type(dtype, ref_levels[0])
-        if ref_levels is not None
-        else dtype
-    )
-    tri_dtype = (
-        jnp.result_type(dtype, w_xl0, w_yl0, f_lvl) if need_tri_box else dtype
-    )
-    init_carry = (
-        jnp.zeros((*q_shape, c_total), dtype=acc_dtype),
-        jnp.zeros((*q_shape, c_lim), dtype=lo_dtype) if has_lim else None,
-        jnp.zeros((*q_shape, c_lim), dtype=lo_dtype) if has_lim else None,
-        jnp.zeros((*q_shape, c_tri), dtype=tri_dtype) if need_tri_box else None,
-    )
-    (acc_z, lo, hi, tri), _ = lax.scan(
-        _scan_level,
-        init_carry,
-        (jnp.arange(s_lvl, dtype=jnp.int32), z_stack, lw_stack, ref_stack),
-    )
-
-  out_tri = None
-  if reuse_raw_for_tri:
-    out_tri = jnp.moveaxis(acc_z[..., eff_tri_start:], -1, 0)
-  elif need_tri:
-    out_tri = (
-        jnp.moveaxis(tri, -1, 0)
-        if c_tri > 0
-        else jnp.zeros((0, *q_shape), dtype=dtype)
-    )
-
-  if has_lim:
-    lim_vals = acc_z[..., eff_lim_start:]
-    if ref_at_dep is not None:
-      lim_vals = lim_vals + ref_at_dep
-    lim_vals = jnp.clip(lim_vals, lo, hi)
-    if ref_at_dep is not None:
-      lim_vals = lim_vals - ref_at_dep
-    out_c = (
-        lim_vals
-        if eff_lim_start == 0
-        else jnp.concatenate([acc_z[..., :eff_lim_start], lim_vals], axis=-1)
-    )
-  else:
-    out_c = acc_z
-
-  return jnp.moveaxis(out_c, -1, 0), out_tri
+  reference = None
+  if has_lim and limiter_bound_reference is not None:
+    reference = jnp.asarray(limiter_bound_reference, dtype=extended.dtype)
+    reference = reference - jnp.mean(reference)
+    if first_level is not None:
+      levels = first_level + jnp.arange(num_levels)
+      reference = jnp.take(reference, levels, mode='clip')
+  shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
+  lat_bounds, sigma_bounds = _flatten_queries((lat_bounds, sigma_bounds), shape)
+  result, tri = _interpolate_box(
+      spec,
+      stencil,
+      jnp.moveaxis(extended, 0, -1).reshape(-1, c_total),
+      _flatten_queries((lon, sin_lat, sigma), shape),
+      (jnp.asarray(sigma_nodes), lat_bounds, sigma_bounds)
+      + (first_row, first_level),
+      reference,
+  )
+  unflatten = lambda x: jnp.moveaxis(x.reshape(*shape, -1), -1, 0)
+  result = unflatten(result)
+  if not need_tri:
+    return result, None
+  if has_tri:
+    return result, unflatten(tri)
+  return result, result[tri_start:]
 
 
 def wind_sigma_dot_clamp_bounds(
@@ -1226,8 +1618,8 @@ def wind_sigma_dot_clamp_bounds(
 
 
 def interpolate_3d_wind_and_sigma_dot_gather(
-    wind: jax.Array,
-    sigma_dot: jax.Array,
+    wind: jax.Array | SourceBuffer,
+    sigma_dot: jax.Array | SourceBuffer,
     grid: spherical_harmonic.Grid,
     lon: jax.Array,
     sin_lat: jax.Array,
@@ -1235,54 +1627,47 @@ def interpolate_3d_wind_and_sigma_dot_gather(
     centers: Array,
     boundaries: Array,
     *,
-    max_lat_shift: int | None,
-    max_vertical_shift: int | None,
+    lat_bounds: tuple[Array, Array] | None = None,
+    centers_bounds: tuple[Array, Array] | None = None,
+    boundaries_bounds: tuple[Array, Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
   """Fused trilinear gather of `wind` and `sigma_dot` sharing one stencil.
 
-  With both shifts given, the queries are clamped to the same windows as in
-  `semi_lagrangian_matmul.interpolate_3d_wind_and_sigma_dot`.
+  `wind` has shape [C, levels, nx, ny], and `sigma_dot` [1, levels + 1, nx, ny].
+  The bounds optionally clamp the queries (see `wind_sigma_dot_clamp_bounds`).
   """
-  lat_bounds = centers_bounds = boundaries_bounds = None
-  if max_lat_shift is not None and max_vertical_shift is not None:
-    lat_bounds, centers_bounds, boundaries_bounds = wind_sigma_dot_clamp_bounds(
-        grid,
-        lon,
-        sin_lat,
-        sigma,
-        centers,
-        boundaries,
-        max_lat_shift,
-        max_vertical_shift,
-    )
-    centers_bounds, boundaries_bounds = (
-        tuple(b[:, jnp.newaxis, jnp.newaxis] for b in bounds)
-        for bounds in (centers_bounds, boundaries_bounds)
-    )
+  shape = jnp.broadcast_shapes(lon.shape, sin_lat.shape, sigma.shape)
+  lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds = (
+      _flatten_queries(
+          (lon, sin_lat, sigma, lat_bounds, centers_bounds, boundaries_bounds),
+          shape,
+      )
+  )
   h_stencil = horizontal_stencil(
       grid, lon, sin_lat, 'linear', lat_bounds=lat_bounds
   )
   lon_idx, lon_w = h_stencil.lon_indices, h_stencil.lon_weights
-  lat_idx, lat_w = h_stencil.lat_indices, h_stencil.lat_weights
-  ext_size = h_stencil.extended_latitude_size
-  is_tpu = targets_tpu(grid)
+  lat_w = h_stencil.lat_weights
+  wind_ext, first_row, first_center = source_buffer(wind, grid)
+  sd_ext, _, first_boundary = source_buffer(sigma_dot, grid)
+  lat_idx = _relative_to(h_stencil.lat_indices, first_row)
+  ext_size = wind_ext.shape[-1]
   lvl_c_idx, lvl_c_w, _, _, _ = vertical_stencil(
       sigma,
       jnp.asarray(centers),
       'linear',
-      is_tpu=is_tpu,
       sigma_bounds=centers_bounds,
   )
   lvl_b_idx, lvl_b_w, _, _, _ = vertical_stencil(
       sigma,
       jnp.asarray(boundaries),
       'linear',
-      is_tpu=is_tpu,
       sigma_bounds=boundaries_bounds,
   )
-  wind_ext = extend_with_pole_halo(wind, grid)
-  wind_c = jnp.moveaxis(wind_ext, 0, -1).reshape(-1, wind.shape[0])
-  sd_flat = extend_with_pole_halo(sigma_dot, grid).reshape(-1)
+  lvl_c_idx = _relative_to(lvl_c_idx, first_center)
+  lvl_b_idx = _relative_to(lvl_b_idx, first_boundary)
+  wind_c = jnp.moveaxis(wind_ext, 0, -1).reshape(-1, wind_ext.shape[0])
+  sd_flat = sd_ext.reshape(-1)
   stride_z = grid.longitude_nodes * ext_size
   x_base = [xi * ext_size for xi in lon_idx]
   lat_w_exp = [w[..., jnp.newaxis] for w in lat_w]
@@ -1315,4 +1700,5 @@ def interpolate_3d_wind_and_sigma_dot_gather(
       sx = sx + sy * lon_w[b]
     acc_w = acc_w + wx * lvl_c_w[a][..., jnp.newaxis]
     acc_sd = acc_sd + sx * lvl_b_w[a]
-  return jnp.moveaxis(acc_w, -1, 0), acc_sd
+  wind = jnp.moveaxis(acc_w.reshape(*shape, -1), -1, 0)
+  return wind, acc_sd.reshape(shape)

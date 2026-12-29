@@ -2465,26 +2465,17 @@ class SemiLagrangianHybridTest(parameterized.TestCase):
         for k in ('specific_humidity', 'aerosol')
     }
 
-    for method, backend in (('gather', 'cpu'), ('matmul', 'tpu')):
-      with self.subTest(method=method, backend=backend):
-        eq = dataclasses.replace(base_eq, interpolation_method=method)
-        with mock.patch.object(jax, 'default_backend', return_value=backend):
-          jax.clear_caches()
-          ref_out = jax.jit(
-              lambda s: eq.semi_lagrangian_transport(s, dep)
-          )(state)
-          fused_out, tr_low = jax.jit(
-              lambda s: eq.semi_lagrangian_transport_with_low_order_tracers(
-                  s, dep
-              )
-          )(state)
-        assert_states_close(fused_out, ref_out, rtol=2e-5, atol=2e-5)
-        self.assertEqual(set(tr_low.keys()), {'specific_humidity', 'aerosol'})
-        for k in ('specific_humidity', 'aerosol'):
-          np.testing.assert_allclose(
-              tr_low[k], expected_low[k], rtol=2e-5, atol=2e-5, err_msg=k
-          )
-    jax.clear_caches()
+    eq = dataclasses.replace(base_eq, interpolation_method='gather')
+    ref_out = jax.jit(lambda s: eq.semi_lagrangian_transport(s, dep))(state)
+    fused_out, tr_low = jax.jit(
+        lambda s: eq.semi_lagrangian_transport_with_low_order_tracers(s, dep)
+    )(state)
+    assert_states_close(fused_out, ref_out, rtol=2e-5, atol=2e-5)
+    self.assertEqual(set(tr_low.keys()), {'specific_humidity', 'aerosol'})
+    for k in ('specific_humidity', 'aerosol'):
+      np.testing.assert_allclose(
+          tr_low[k], expected_low[k], rtol=2e-5, atol=2e-5, err_msg=k
+      )
 
 
 def interpolate_state_hybrid_to_sigma(
