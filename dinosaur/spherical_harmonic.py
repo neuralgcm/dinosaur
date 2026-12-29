@@ -575,6 +575,14 @@ def _transform_einsum(
     precision: jax.lax.PrecisionLike,
 ) -> jax.Array:
   """einsum for calculating Fourier and Legendre transforms."""
+  in_subscripts, _ = subscripts.split('->')
+  _, rhs_subscripts = in_subscripts.split(',')
+  leading_shape = rhs.shape[: rhs.ndim - len(rhs_subscripts.replace('...', ''))]
+  if not leading_shape or leading_shape[-1] == 1:
+    # Surface fields always use full precision, which costs little. The mean of
+    # `log_surface_pressure` is large: with 'tensorfloat32', the pressure would
+    # be wrong by about 0.1%.
+    precision = None
   precision = jax_numpy_utils.resolve_dot_precision(
       precision, lhs, rhs, float32_algorithm=FAST_TRANSFORM_DOT_ALGORITHM
   )
@@ -584,9 +592,6 @@ def _transform_einsum(
   out_ndim = len(
       jax.eval_shape(functools.partial(jnp.einsum, subscripts), lhs, rhs).shape
   )
-  in_subscripts, _ = subscripts.split('->')
-  _, rhs_subscripts = in_subscripts.split(',')
-
   if rhs.ndim == len(rhs_subscripts.replace('...', '')):
     # no ellipsis dimensions
     subscripts = subscripts.replace('...', '')
@@ -649,6 +654,9 @@ class FastSphericalHarmonics(SphericalHarmonics):
   This version of spherical harmonics also supports model parallelism, if
   `spmd_mesh` is provided. The additional optional arguments allow for low-level
   control of how the transforms are implemented.
+
+  `transform_precision` is the precision of the matrix products, by default full
+  float32 precision. It only applies to fields with several levels.
 
   `base_shape_multiple` (by default 8 with model parallelism, else 1) is the
   multiple, per shard, to which the modal shape is padded.

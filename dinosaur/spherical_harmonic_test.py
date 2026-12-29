@@ -16,8 +16,11 @@
 
 import functools
 from typing import Any
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
+from dinosaur import jax_numpy_utils
 from dinosaur import spherical_harmonic
 import jax
 import jax.numpy as jnp
@@ -338,6 +341,38 @@ class GridTest(parameterized.TestCase):
     np.testing.assert_allclose(
         nodal_out['matmul'], nodal_out['fft'], atol=1e-5, rtol=1e-5
     )
+
+  @parameterized.parameters(
+      ((), 'full'),
+      ((1,), 'full'),
+      ((2,), 'low'),
+      ((2, 1), 'full'),
+  )
+  def testTransformPrecisionOfSurfaceFields(self, leading_shape, expected):
+    self.enter_context(jax.enable_x64(False))
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=functools.partial(
+            spherical_harmonic.FastSphericalHarmonics,
+            transform_precision='tensorfloat32',
+            fourier_method='matmul',
+        )
+    )
+    precisions = {
+        name: jax_numpy_utils.resolve_dot_precision(value, jnp.ones(1))
+        for name, value in [('full', None), ('low', 'tensorfloat32')]
+    }
+    for transform, shape in [
+        (grid.to_nodal, grid.modal_shape),
+        (grid.to_modal, grid.nodal_shape),
+    ]:
+      with mock.patch.object(
+          spherical_harmonic, 'einsum', wraps=spherical_harmonic.einsum
+      ) as einsum:
+        transform(jnp.ones(leading_shape + shape, jnp.float32))
+      self.assertEqual(
+          [call.kwargs['precision'] for call in einsum.call_args_list],
+          [precisions[expected]] * 2,
+      )
 
   @parameterized.product(
       wavenumbers=(32, 137, 255),
