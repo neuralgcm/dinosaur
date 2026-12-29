@@ -3009,8 +3009,11 @@ class PrimitiveEquationsHybridTest(parameterized.TestCase):
     expected = gradient(scales.ATMOSPHERIC_SCALE)
     actual = gradient(scales.DEFAULT_SCALE)
     self.assertGreater(np.abs(expected).max(), 0)
+    # Rounding errors of the log surface pressure are larger in the default
+    # units, and in transforms on TPU.
+    rtol = 3e-2 if jax.default_backend() == 'tpu' else 2e-3
     np.testing.assert_allclose(
-        actual, expected, atol=1e-3 * np.abs(expected).max()
+        actual, expected, atol=rtol * np.abs(expected).max()
     )
 
   @parameterized.parameters(
