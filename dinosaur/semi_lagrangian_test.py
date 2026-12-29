@@ -35,6 +35,14 @@ import numpy as np
 jax.config.parse_flags_with_absl()
 
 
+class _PaddedSphericalHarmonics(spherical_harmonic.FastSphericalHarmonics):
+  """Pads the nodal shape to a multiple of 8, also without sharding."""
+
+  @functools.cached_property
+  def nodal_shape(self):
+    return tuple(-(-n // 8) * 8 for n in self.nodal_limits)
+
+
 class GeometryTest(parameterized.TestCase):
 
   def test_cartesian_round_trip(self):
@@ -741,10 +749,7 @@ class InterpolationTest(parameterized.TestCase):
         total_wavenumbers=23,
         longitude_nodes=68,
         latitude_nodes=34,
-        spherical_harmonics_impl=functools.partial(
-            spherical_harmonic.FastSphericalHarmonics,
-            nodal_shape_multiple=8,
-        ),
+        spherical_harmonics_impl=_PaddedSphericalHarmonics,
     )
     self.assertEqual(padded_grid.nodal_shape, (72, 40))
     self.assertEqual(padded_grid.nodal_padding, (4, 6))

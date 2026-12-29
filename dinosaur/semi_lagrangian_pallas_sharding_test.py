@@ -118,7 +118,7 @@ def _set_up_kernel(test):
   test.enter_context(jax.enable_x64(False))
 
 
-def _sharded(grid, z, x, y, nodal_shape_multiple=1):
+def _sharded(grid, z, x, y):
   if len(jax.devices()) < z * x * y:
     raise absltest.unittest.SkipTest(f'needs {z * x * y} devices')
   devices = np.array(jax.devices()[: z * x * y]).reshape((z, x, y))
@@ -126,10 +126,7 @@ def _sharded(grid, z, x, y, nodal_shape_multiple=1):
   return dataclasses.replace(
       grid,
       spmd_mesh=mesh,
-      spherical_harmonics_impl=functools.partial(
-          spherical_harmonic.FastSphericalHarmonics,
-          nodal_shape_multiple=nodal_shape_multiple,
-      ),
+      spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
   )
 
 
@@ -277,20 +274,16 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
     self._assert_close(run(_sharded(grid, z, x, y)), run(grid))
 
   @parameterized.parameters(
-      # No mesh, but padding of both axes.
-      dict(z=1, x=1, y=1, multiple=3),
-      # The last shard has some padding, or nothing else.
-      dict(z=1, x=1, y=2, multiple=9),
-      dict(z=2, x=1, y=3, multiple=8),
+      dict(z=2, x=1, y=3, longitudes=32, latitudes=16),
+      # The last shards only have padding.
+      dict(z=1, x=1, y=8, longitudes=32, latitudes=17),
       # Only longitudes have padding.
-      dict(z=1, x=1, y=4, multiple=4, longitudes=42),
-      dict(z=1, x=2, y=2, multiple=3),
+      dict(z=1, x=4, y=2, longitudes=42, latitudes=16),
+      dict(z=1, x=4, y=2, longitudes=42, latitudes=17),
   )
-  def test_padding(self, z, x, y, multiple, longitudes=32):
-    grid = _grid(longitudes, 16)
-    padded = _sharded(grid, z, x, y, multiple)
-    if z * x * y == 1:
-      padded = dataclasses.replace(padded, spmd_mesh=None)
+  def test_padding(self, z, x, y, longitudes, latitudes):
+    grid = _grid(longitudes, latitudes)
+    padded = _sharded(grid, z, x, y)
     padding = padded.nodal_padding
     self.assertGreater(max(padding), 0)
     fields, queries, _ = _setup(
@@ -311,7 +304,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
             levels=16,
             limited=True,
         )
-        return out[..., :longitudes, :16]
+        return out[..., :longitudes, :latitudes]
 
       values, vjp = jax.vjp(function, fields, *queries)
       return values, vjp(jnp.asarray(weights, fields.dtype))
@@ -355,7 +348,7 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
     grid = spherical_harmonic.Grid.TL159(
         spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
     )
-    mesh = _sharded(grid, 1, 1, 8).spmd_mesh
+    mesh = _sharded(grid, 1, 1, 7).spmd_mesh
     padded = dataclasses.replace(grid, spmd_mesh=mesh)
     self.assertGreater(padded.nodal_shape[-1], grid.nodal_shape[-1])
     vertical = sigma_coordinates.SigmaCoordinates.equidistant(8)

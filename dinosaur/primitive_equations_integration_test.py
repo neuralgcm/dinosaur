@@ -49,14 +49,6 @@ except RuntimeError:
   pass
 
 
-# A sharded grid pads its nodal axes by default (to a multiple of 8 per shard),
-# and the semi-Lagrangian interpolation then all-gathers the latitude axis. The
-# nearest-neighbour halo exchange needs the unpadded grid, which is requested
-# with `nodal_shape_multiple=1`.
-_UNPADDED_FAST_HARMONICS = functools.partial(
-    spherical_harmonic.FastSphericalHarmonics, nodal_shape_multiple=1
-)
-
 # Window half-width of the out-of-window test, and the displacement range (in
 # grid cells) of its departure points: beyond the window, by up to 2S + 3.
 _SHIFT = 2
@@ -458,7 +450,7 @@ class IntegrationTest(parameterized.TestCase):
     def build_hybrid_coords(mesh):
       return coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T31(
-              spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS,
+              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
               radius=physics_specs.radius,
           ),
           hybrid_levels,
@@ -570,7 +562,7 @@ class IntegrationTest(parameterized.TestCase):
     def build_coords(mesh):
       return coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T31(
-              spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS
+              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
           ),
           sigma_coordinates.SigmaCoordinates.equidistant(num_layers),
           spmd_mesh=mesh,
@@ -663,7 +655,9 @@ class IntegrationTest(parameterized.TestCase):
     On the first and last z-shard, no stencil may use the halo levels that the
     cyclic exchange fills from the opposite end of the column.
     """
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     grid = spherical_harmonic.Grid.T21(**grid_kwargs)
     cases = [
         # (layers, z-shards, max_vertical_shift, vertical order)
@@ -734,7 +728,9 @@ class IntegrationTest(parameterized.TestCase):
   )
   def test_sharded_gather_gradients(self, shape, layers, shift):
     """Values and gradients of 'gather' don't depend on the sharding."""
-    kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     grid = spherical_harmonic.Grid.T21(**kwargs)
     mesh = jax.sharding.Mesh(
         np.array(jax.devices()[: int(np.prod(shape))]).reshape(shape),
@@ -812,7 +808,9 @@ class IntegrationTest(parameterized.TestCase):
   def test_semi_lagrangian_mesh_with_non_spatial_axes(self):
     """Only spatial sharding selects the sharded interpolation."""
     layers = 8
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     grid = spherical_harmonic.Grid.T21(**grid_kwargs)
     centers = sigma_coordinates.SigmaCoordinates.equidistant(layers).centers
     lon, sin_lat, sigma = _displaced_queries(
@@ -940,7 +938,9 @@ class IntegrationTest(parameterized.TestCase):
 
   def test_semi_lagrangian_platform_follows_the_mesh(self):
     """The mesh's devices, not the default backend, pick the layouts."""
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     mesh = jax.sharding.Mesh(
         np.array(jax.devices()[:2]).reshape((1, 1, 2)),
         axis_names=['z', 'x', 'y'],
@@ -963,7 +963,9 @@ class IntegrationTest(parameterized.TestCase):
 
   def test_semi_lagrangian_zero_shift_sharded(self):
     """`max_*_shift=0` (a one-cell window) exchanges a wide enough halo."""
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     layers = 16
     grid = spherical_harmonic.Grid.T31(**grid_kwargs)
     centers = sigma_coordinates.SigmaCoordinates.equidistant(layers).centers

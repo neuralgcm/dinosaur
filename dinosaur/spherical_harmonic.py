@@ -675,13 +675,11 @@ class FastSphericalHarmonics(SphericalHarmonics):
   control of how the transforms are implemented.
 
   `base_shape_multiple` (by default 8 with model parallelism, else 1) is the
-  multiple, per shard, to which the modal shape is padded.
-  `nodal_shape_multiple` is the same for the nodal shape and defaults to
-  `base_shape_multiple`. Pass `nodal_shape_multiple=1` for a sharded grid with
-  no nodal padding beyond what the shard counts require: `fourier_method='fft'`
-  needs that in longitude, and the semi-Lagrangian interpolation needs it in
-  latitude to exchange halos between neighbouring shards instead of gathering
-  the whole axis (see `semi_lagrangian`).
+  multiple, per shard, to which the modal shape is padded. The nodal shape is
+  only padded if the numbers of shards don't divide it. It is best to avoid
+  that: `fourier_method='fft'` doesn't support padding in longitude, and with
+  padding in latitude, the semi-Lagrangian interpolation gathers the whole axis
+  instead of exchanging halos between neighbouring shards.
 
   With `transpose_levels=True`, a sharded field is redistributed for each
   transform so that every device holds some of the levels at all longitudes and
@@ -700,9 +698,6 @@ class FastSphericalHarmonics(SphericalHarmonics):
   stacked_fourier_transforms: bool | None = None
   transform_precision: jax.lax.PrecisionLike = None
   fourier_method: Literal['matmul', 'fft'] | None = None
-  nodal_shape_multiple: int | None = dataclasses.field(
-      default=None, kw_only=True
-  )
   transpose_levels: bool | None = dataclasses.field(default=None, kw_only=True)
 
   def __post_init__(self):
@@ -712,12 +707,6 @@ class FastSphericalHarmonics(SphericalHarmonics):
     if self.base_shape_multiple is None:
       shape_multiple = 8 if model_parallelism else 1
       object.__setattr__(self, 'base_shape_multiple', shape_multiple)
-
-    if self.nodal_shape_multiple is None:
-      # By default the nodal grid is padded like the modal one.
-      object.__setattr__(
-          self, 'nodal_shape_multiple', self.base_shape_multiple
-      )
 
     if self.reverse_einsum_arg_order is None:
       object.__setattr__(self, 'reverse_einsum_arg_order', model_parallelism)
@@ -783,7 +772,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
     if method == 'fft' and self.nodal_padding[0]:
       raise ValueError(
           'fourier_method="fft" does not support nodal padding in longitude; '
-          f'got {self.nodal_padding[0]=} from {self.nodal_shape_multiple=}'
+          f'got {self.nodal_padding[0]=}'
       )
     return method
 
@@ -803,10 +792,8 @@ class FastSphericalHarmonics(SphericalHarmonics):
 
   @functools.cached_property
   def nodal_shape(self) -> tuple[int, int]:
-    base = self.nodal_shape_multiple or 1
-    x_shards, y_shards = self._mesh_shape()
-    shape_multiples = (base * x_shards, base * y_shards)
-    return tuple(map(_round_to_multiple, self.nodal_limits, shape_multiples))  # pyrefly: ignore[bad-return]
+    shards = self._mesh_shape()
+    return tuple(map(_round_to_multiple, self.nodal_limits, shards))  # pyrefly: ignore[bad-return]
 
   @functools.cached_property
   def modal_shape(self) -> tuple[int, int]:
