@@ -43,8 +43,13 @@ class ResolveDotPrecisionTest(parameterized.TestCase):
   )
   def test_legacy_alias_normalization(self, precision, expected):
     x = np.zeros((2, 2), np.float32)
-    with mock.patch.object(  # older GPUs always resolve to HIGHEST
-        jax_numpy_utils, '_gpu_supports_bf16_dot_algorithms', return_value=True
+    with (
+        mock.patch.object(jax, 'default_backend', return_value='gpu'),
+        mock.patch.object(  # older GPUs always resolve to HIGHEST
+            jax_numpy_utils,
+            '_gpu_supports_bf16_dot_algorithms',
+            return_value=True,
+        ),
     ):
       resolved = jax_numpy_utils.resolve_dot_precision(precision, x, x)
     self.assertEqual(resolved, expected)
@@ -183,6 +188,20 @@ class CumsumTest(parameterized.TestCase):
     expected = jax_numpy_utils.reverse_cumsum(x, axis=axis, method='jax')
     actual = jax_numpy_utils.reverse_cumsum(x, axis=axis, method='dot')
     np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+  @parameterized.parameters(0, 1, 2)
+  def test_cumsum_rounds_only_the_binary_matrix(self, axis):
+    x = jnp.ones((3, 4, 5), jnp.float32)
+    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+      jaxpr = jax.make_jaxpr(
+          lambda x: jax_numpy_utils.cumsum(x, axis=axis, method='dot')
+      )(x)
+    (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
+    self.assertEqual([v.aval.ndim for v in dot.invars], [2, 3])
+    self.assertEqual(
+        dot.params['precision'],
+        (jax.lax.Precision.DEFAULT, jax.lax.Precision.HIGHEST),
+    )
 
   def test_shmap(self):
     x = np.random.RandomState(0).randn(16)

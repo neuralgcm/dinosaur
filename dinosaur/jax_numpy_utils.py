@@ -278,10 +278,11 @@ def _single_device_dot_cumsum(
   j = jnp.arange(size)[jnp.newaxis, :]
   op = jnp.greater_equal if reverse else jnp.less_equal
   w = op(i, j).astype(x.dtype)
-  out_axes = list(range(x.ndim))
-  out_axes[axis] = x.ndim
+  # The new axis comes first because einsum may otherwise swap its operands,
+  # but not their precisions.
+  out_axes = [x.ndim] + [k for k in range(x.ndim) if k != axis]
   precision = resolve_dot_precision(None, w, x, lhs_exact_in_bf16=True)
-  return _einsum(
+  result = _einsum(
       w,
       [axis, x.ndim],
       x,
@@ -289,6 +290,7 @@ def _single_device_dot_cumsum(
       out_axes,
       precision=precision,
   )
+  return jnp.moveaxis(result, 0, axis)
 
 
 def _parallel_dot_cumsum(
