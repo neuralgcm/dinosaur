@@ -715,6 +715,8 @@ class GridTest(parameterized.TestCase):
   def testToModalWithLongitudinalDerivative(self, impl, sharded=False):
     mesh = None
     if sharded:
+      if len(jax.devices()) < 8:
+        self.skipTest('needs 8 devices')
       devices = np.array(jax.devices()[:8]).reshape(2, 2, 2)
       mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
     grid = spherical_harmonic.Grid.T21(
