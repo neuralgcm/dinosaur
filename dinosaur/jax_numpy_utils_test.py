@@ -190,17 +190,18 @@ class CumsumTest(parameterized.TestCase):
     np.testing.assert_allclose(actual, expected, atol=1e-6)
 
   @parameterized.parameters(0, 1, 2)
-  def test_cumsum_rounds_only_the_binary_matrix(self, axis):
+  def test_cumsum_on_tpu_keeps_data_in_float32(self, axis):
     x = jnp.ones((3, 4, 5), jnp.float32)
     with mock.patch.object(jax, 'default_backend', return_value='tpu'):
       jaxpr = jax.make_jaxpr(
           lambda x: jax_numpy_utils.cumsum(x, axis=axis, method='dot')
       )(x)
     (dot,) = [e for e in jaxpr.eqns if e.primitive.name == 'dot_general']
-    self.assertEqual([v.aval.ndim for v in dot.invars], [2, 3])
+    dtypes = {v.aval.ndim: v.aval.dtype for v in dot.invars}
+    self.assertEqual(dtypes, {2: jnp.bfloat16, 3: jnp.float32})
+    self.assertEqual(dot.outvars[0].aval.dtype, jnp.float32)
     self.assertEqual(
-        dot.params['precision'],
-        (jax.lax.Precision.DEFAULT, jax.lax.Precision.HIGHEST),
+        dot.params['precision'], (jax.lax.Precision.HIGHEST,) * 2
     )
 
   def test_shmap(self):

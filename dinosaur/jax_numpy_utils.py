@@ -277,20 +277,16 @@ def _single_device_dot_cumsum(
   i = jnp.arange(size)[:, jnp.newaxis]
   j = jnp.arange(size)[jnp.newaxis, :]
   op = jnp.greater_equal if reverse else jnp.less_equal
-  w = op(i, j).astype(x.dtype)
-  # The new axis comes first because einsum may otherwise swap its operands,
-  # but not their precisions.
-  out_axes = [x.ndim] + [k for k in range(x.ndim) if k != axis]
-  precision = resolve_dot_precision(None, w, x, lhs_exact_in_bf16=True)
-  result = _einsum(
-      w,
-      [axis, x.ndim],
-      x,
-      list(range(x.ndim)),
-      out_axes,
-      precision=precision,
+  dtype = jnp.result_type(x)
+  if dtype == jnp.float32 and jax.default_backend() == 'tpu':
+    # Zeros and ones are exact in bfloat16, which needs fewer passes.
+    dtype = jnp.bfloat16
+  w = op(i, j).astype(dtype)
+  out_axes = list(range(x.ndim))
+  out_axes[axis] = x.ndim
+  return precise_einsum(
+      w, [axis, x.ndim], x, list(range(x.ndim)), out_axes
   )
-  return jnp.moveaxis(result, 0, axis)
 
 
 def _parallel_dot_cumsum(
