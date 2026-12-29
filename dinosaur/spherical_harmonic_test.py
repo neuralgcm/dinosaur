@@ -20,7 +20,6 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from dinosaur import jax_numpy_utils
 from dinosaur import spherical_harmonic
 import jax
 import jax.numpy as jnp
@@ -358,7 +357,9 @@ class GridTest(parameterized.TestCase):
         )
     )
     precisions = {
-        name: jax_numpy_utils.resolve_dot_precision(value, jnp.ones(1))
+        name: spherical_harmonic.jax_numpy_utils.resolve_dot_precision(
+            value, jnp.ones(1)
+        )
         for name, value in [('full', None), ('low', 'tensorfloat32')]
     }
     for transform, shape in [
