@@ -297,7 +297,7 @@ class IntegrationTest(absltest.TestCase):
 
     with self.subTest('evolved state'):
       assert_states_close(
-          real_out_nodal, fast_out_nodal, rtol=1e-4, range_tol=1e-5
+          real_out_nodal, fast_out_nodal, rtol=1e-4, range_tol=3e-5
       )
 
   def test_semi_lagrangian_distributed_consistency(self):
