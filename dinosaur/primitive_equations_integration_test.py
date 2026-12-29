@@ -852,8 +852,6 @@ class IntegrationTest(parameterized.TestCase):
           spmd_mesh=mesh_of((2, 1, 1, 2)), **grid_kwargs
       )
       self.assertIsNotNone(semi_lagrangian_sharding.spatial_mesh(mixed_grid))
-      # The shard_map is manual over 'x' and 'y' only: the batch axis of the
-      # mesh stays under automatic sharding.
       actual = semi_lagrangian.interpolate_3d(
           fields, mixed_grid, lon, sin_lat, sigma, centers, **kw
       )
@@ -865,6 +863,15 @@ class IntegrationTest(parameterized.TestCase):
           grid, 'cubic', method='gather', max_lat_shift=2
       )(fields[0], lon, sin_lat)
       np.testing.assert_allclose(actual_2d, expected_2d, rtol=0, atol=2e-5)
+
+    with self.subTest('vmap over the batch axis'):
+      interpolate = lambda *args: semi_lagrangian.interpolate_3d(
+          args[0], mixed_grid, *args[1:], centers, **kw
+      )
+      args = [jnp.stack([x, x]) for x in (fields, lon, sin_lat, sigma)]
+      batched = jax.jit(jax.vmap(interpolate, spmd_axis_name='batch'))(*args)
+      for actual in batched:
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-5)
 
   def test_semi_lagrangian_step_with_batch_only_mesh(self):
     """A mesh that shards no spatial axis leaves the model step as it is."""

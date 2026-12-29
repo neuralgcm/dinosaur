@@ -106,9 +106,9 @@ def _run(
 
   sizes = [x.shape[1] for x in fields]
   field_spec = P(None, z_axis, 'x', 'y')
-  results = semi_lagrangian_sharding.shard_map(
+  results = jax.shard_map(
       on_shard,
-      mesh,
+      mesh=mesh,
       in_specs=(
           field_spec,
           P(z_axis, 'x', 'y'),

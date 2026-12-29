@@ -127,6 +127,61 @@ class SemiLagrangianPallasShardingTest(parameterized.TestCase):
         self._assert_close(actual, expected, rtol=5e-5)
 
   @parameterized.parameters(
+      dict(y=1, spmd_axis_name='batch'),
+      dict(y=1, spmd_axis_name=None),
+      dict(y=2, spmd_axis_name='batch'),
+  )
+  def test_batch_axis(self, y, spmd_axis_name):
+    """A mesh may also, or only, spread the members of a batch."""
+    levels = 8
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
+    if len(jax.devices()) < 2 * y:
+      raise absltest.unittest.SkipTest(f'needs {2 * y} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[: 2 * y]).reshape((2, 1, 1, y)),
+        axis_names=['batch', 'z', 'x', 'y'],
+    )
+    members = [
+        semi_lagrangian_pallas_test._setup(grid, levels, 1, seed=seed)
+        for seed in range(2)
+    ]
+    args = [
+        jnp.stack(x) for x in zip(*((f, *queries) for f, queries, _ in members))
+    ]
+
+    def run(grid, *args, **vmap_kwargs):
+      def loss(fields, *queries):
+        out = _interpolate(fields, grid, *queries, levels=levels)
+        return jnp.sum(jnp.sin(out)), out
+
+      fn = jax.value_and_grad(loss, argnums=(0, 1, 2, 3), has_aux=True)
+      return jax.jit(jax.vmap(fn, **vmap_kwargs))(*args)
+
+    call_kernel = semi_lagrangian_pallas._call_kernel
+
+    def check_axes(*args, **kwargs):
+      # On several devices, JAX rejects a kernel elsewhere, but only on TPU.
+      self.assertEqual(
+          set(jax.sharding.get_abstract_mesh().manual_axes),
+          set(mesh.axis_names),
+      )
+      return call_kernel(*args, **kwargs)
+
+    expected = run(grid, *args)
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('batch')
+    )
+    with mock.patch.object(semi_lagrangian_pallas, '_call_kernel', check_axes):
+      actual = run(
+          dataclasses.replace(grid, spmd_mesh=mesh),
+          *jax.device_put(args, sharding),
+          spmd_axis_name=spmd_axis_name,
+      )
+    self._assert_close(actual, expected)
+
+  @parameterized.parameters(
       dict(z=2, x=2, y=2, order='cubic', limited=True),
       # Shards share the polar rows.
       dict(z=1, x=1, y=4, order='cubic', limited=True),

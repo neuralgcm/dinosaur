@@ -120,6 +120,7 @@ class GeometryTest(parameterized.TestCase):
 
 
 class InterpolatorTest(parameterized.TestCase):
+  # method='gather' takes any number of points; the default on TPU doesn't.
 
   @parameterized.parameters(
       dict(order='linear', limiter=None),
@@ -129,7 +130,9 @@ class InterpolatorTest(parameterized.TestCase):
   )
   def test_exact_for_constants(self, order, limiter):
     grid = spherical_harmonic.Grid.T21()
-    interpolator = semi_lagrangian.GridInterpolator(grid, order, limiter)
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order, limiter, method='gather'
+    )
     field = 2.5 * jnp.ones(grid.nodal_shape)
     rng = np.random.RandomState(0)
     lon = rng.uniform(0, 2 * np.pi, size=200)
@@ -154,7 +157,9 @@ class InterpolatorTest(parameterized.TestCase):
       ) + lon**degree * phi**degree * 0.05
 
     field = jnp.asarray(poly(lon_mesh, phi_mesh))
-    interpolator = semi_lagrangian.GridInterpolator(grid, order)
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order, method='gather'
+    )
     # Interior points, away from the longitude wrap (where the unwrapped
     # coordinate makes lon**k non-periodic) and away from the pole halo.
     rng = np.random.RandomState(1)
@@ -167,7 +172,9 @@ class InterpolatorTest(parameterized.TestCase):
     grid = spherical_harmonic.Grid.T21()
     lon_mesh, sin_lat_mesh = grid.nodal_mesh
     field = jnp.asarray(np.sin(2 * lon_mesh) * (1 - sin_lat_mesh**2))
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', method='gather'
+    )
     rng = np.random.RandomState(2)
     # points straddling the wrap at lon = 0 == 2π.
     lon = rng.uniform(-0.2, 0.2, size=100)
@@ -197,7 +204,9 @@ class InterpolatorTest(parameterized.TestCase):
         smooth(np.stack(semi_lagrangian.lon_lat_to_cartesian(
             lon_mesh, sin_lat_mesh)))
     )
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', method='gather'
+    )
     rng = np.random.RandomState(3)
     # Points at and around both poles, poleward of the last grid ring.
     max_phi = np.arcsin(grid.nodal_axes[1]).max()
@@ -219,7 +228,9 @@ class InterpolatorTest(parameterized.TestCase):
     fields = jnp.asarray(rng.normal(size=(3,) + grid.nodal_shape))
     lon = rng.uniform(0, 2 * np.pi, size=(3, 10))
     sin_lat = np.sin(rng.uniform(-1.4, 1.4, size=(3, 10)))
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', method='gather'
+    )
     batched = interpolator(fields, jnp.asarray(lon), jnp.asarray(sin_lat))
     for k in range(3):
       single = interpolator(
@@ -250,7 +261,7 @@ class InterpolatorTest(parameterized.TestCase):
         latitude_nodes=33,
         latitude_spacing='equiangular_with_poles',
     )
-    interpolator = semi_lagrangian.GridInterpolator(grid)
+    interpolator = semi_lagrangian.GridInterpolator(grid, method='gather')
     field = jnp.zeros(grid.nodal_shape)
     points = jnp.zeros((4,))
     with self.assertRaisesRegex(ValueError, 'nodes at the poles'):
@@ -272,12 +283,12 @@ class InterpolatorTest(parameterized.TestCase):
     rng = np.random.RandomState(5)
     lon = jnp.asarray(rng.uniform(0, 2 * np.pi, size=1000))
     sin_lat = jnp.asarray(np.sin(rng.uniform(-0.3, 0.3, size=1000)))
-    unlimited = semi_lagrangian.GridInterpolator(grid, 'cubic')(
-        field, lon, sin_lat
-    )
-    limited = semi_lagrangian.GridInterpolator(grid, 'cubic', 'quasi_monotone')(
-        field, lon, sin_lat
-    )
+    unlimited = semi_lagrangian.GridInterpolator(
+        grid, 'cubic', method='gather'
+    )(field, lon, sin_lat)
+    limited = semi_lagrangian.GridInterpolator(
+        grid, 'cubic', 'quasi_monotone', method='gather'
+    )(field, lon, sin_lat)
     with self.subTest('cubic overshoots without limiter'):
       self.assertLess(np.min(np.asarray(unlimited)), -1e-3)
       self.assertGreater(np.max(np.asarray(unlimited)), 1 + 1e-3)
@@ -302,7 +313,8 @@ class InterpolatorTest(parameterized.TestCase):
     # includes out-of-range sigma to exercise constant extrapolation.
     sigma = jnp.asarray(rng.uniform(-0.2, 1.2, size=shape))
     values = semi_lagrangian.interpolate_3d(
-        field, grid, lon, sin_lat, sigma, sigma_nodes=centers, order='linear'
+        field, grid, lon, sin_lat, sigma, sigma_nodes=centers, order='linear',
+        method='gather',
     )
     sigma_clipped = np.clip(sigma, centers[0], centers[-1])
     horizontal_at_points = 1 + 0.3 * np.asarray(sin_lat)
@@ -336,7 +348,7 @@ class InterpolatorTest(parameterized.TestCase):
     sin_lat = jnp.asarray(np.sin(rng.uniform(-1.4, 1.4, size=shape)))
     # interior cells only: [centers[1], centers[-2]]
     sigma = jnp.asarray(rng.uniform(centers[1], centers[-2], size=shape))
-    kwargs = dict(sigma_nodes=centers, order='cubic')
+    kwargs = dict(sigma_nodes=centers, order='cubic', method='gather')
     cubic = semi_lagrangian.interpolate_3d(
         field, grid, lon, sin_lat, sigma, vertical_order='cubic', **kwargs
     )
@@ -369,6 +381,7 @@ class InterpolatorTest(parameterized.TestCase):
       results[vertical_order] = semi_lagrangian.interpolate_3d(
           field, grid, lon, sin_lat, sigma,
           sigma_nodes=centers, order='cubic', vertical_order=vertical_order,
+          method='gather',
       )
     # The two orders sum the same terms through differently structured
     # programs, so in float32 they agree to rounding of the O(1) stencil
@@ -411,6 +424,7 @@ class InterpolatorTest(parameterized.TestCase):
         sin_lat,
         sigma,
         sigma_nodes=vertical.centers,
+        method='gather',
         order='cubic',
         limiter='quasi_monotone',
         vertical_order=vertical_order,
@@ -512,7 +526,9 @@ class DifferentiabilityTest(parameterized.TestCase):
     grid = spherical_harmonic.Grid.T21()
     rng = np.random.RandomState(1)
     field = jnp.asarray(rng.normal(size=grid.nodal_shape))
-    interpolator = semi_lagrangian.GridInterpolator(grid, order='cubic')
+    interpolator = semi_lagrangian.GridInterpolator(
+        grid, order='cubic', method='gather'
+    )
 
     def loss(sin_lat):
       lon = jnp.asarray([0.3, 1.0, 2.0])

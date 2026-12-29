@@ -18,6 +18,10 @@ If a grid is split over the devices of a mesh with axes 'z', 'x' and 'y', each
 of them interpolates at its own arrival points, in a `shard_map`. It gets the
 values within the windows of these points from the other devices, with the
 functions `gather_longitude_and_lat_halo` and `gather_level_halo`.
+
+The mesh may have other axes, e.g. 'batch'. Each `shard_map` includes them, too.
+Otherwise, Pallas kernels and `jax.vmap` with `spmd_axis_name='batch'` don't
+work. Without `spmd_axis_name`, every device computes the whole batch.
 """
 
 from __future__ import annotations
@@ -45,22 +49,6 @@ def spatial_mesh(
 def level_shards(mesh: jax.sharding.Mesh | None) -> int:
   """Number of shards along the mesh's vertical axis 'z' (1 if it has none)."""
   return mesh.shape['z'] if mesh is not None and 'z' in mesh.axis_names else 1
-
-
-def shard_map(f, mesh: jax.sharding.Mesh, in_specs, out_specs, **kwargs):
-  """`jax.shard_map` of `f`, manual over the spatial axes of `mesh` only.
-
-  Any other axis of the mesh (e.g. 'batch') is left to automatic sharding,
-  so `f` sees it as an ordinary array axis.
-  """
-  return jax.shard_map(
-      f,
-      mesh=mesh,
-      in_specs=in_specs,
-      out_specs=out_specs,
-      axis_names=frozenset('zxy') & frozenset(mesh.axis_names),
-      **kwargs,
-  )
 
 
 def pad_levels(x: jax.Array, axis: int, z_shards: int) -> jax.Array:

@@ -61,6 +61,11 @@ Batching. `jax.vmap` adds an axis to the grid of kernel calls, as if every batch
 element had its own departure points. Stack fields that share them as channels
 instead, so that they share the stencils.
 
+To spread a batch over devices, give the grid a mesh with an axis for it, and
+pass the axis to `jax.vmap` as `spmd_axis_name`. JAX can't partition a Pallas
+kernel by itself. Without a mesh it raises an error, and without
+`spmd_axis_name` every device computes the whole batch.
+
 Two-dimensional interpolation. Fields of a single level use the same kernel,
 with bands of latitudes in place of levels (`_interpolate_bands`), so that they
 fill the sublanes too. Several levels are a batch.
@@ -2746,37 +2751,63 @@ def _interpolate(
       ),
   )
   queries = [lon, sin_lat, sigma]
+  constants = [(s.nodes, s.reference) for s in sources]
+
+  def make_sources(values, constants):
+    return [
+        dataclasses.replace(s, values=x, nodes=nodes, reference=reference)
+        for s, x, (nodes, reference) in zip(sources, values, constants)
+    ]
+
   mesh = semi_lagrangian_sharding.spatial_mesh(grid)
   if mesh is None:
-    queries = [
-        _pin_nodal_layout(q[..., : grid.longitude_nodes, : grid.latitude_nodes])
-        for q in queries
-    ]
-    block = _Block(
-        rows=np.arange(grid.latitude_nodes, dtype=np.int32),
-        levels=np.arange(lon.shape[0], dtype=np.int32),
-        row_origin=-lagrange_interpolation.HALO_WIDTH,
-    )
-    sources = [
-        dataclasses.replace(
-            s,
-            values=lagrange_interpolation.extend_with_pole_halo(
-                _pin_nodal_layout(s.values), grid
-            ),
-        )
-        for s in sources
-    ]
-    results = _interpolate_slabs(sources, grid, *queries, block, **kwargs)
-    return [
-        _pad_nodes(_pin_nodal_layout(x), *grid.nodal_padding) for x in results
-    ]
+
+    def interpolate_all(values, queries, constants):
+      queries = [
+          _pin_nodal_layout(
+              q[..., : grid.longitude_nodes, : grid.latitude_nodes]
+          )
+          for q in queries
+      ]
+      block = _Block(
+          rows=np.arange(grid.latitude_nodes, dtype=np.int32),
+          levels=np.arange(lon.shape[0], dtype=np.int32),
+          row_origin=-lagrange_interpolation.HALO_WIDTH,
+      )
+      values = [
+          lagrange_interpolation.extend_with_pole_halo(
+              _pin_nodal_layout(x), grid
+          )
+          for x in values
+      ]
+      results = _interpolate_slabs(
+          make_sources(values, constants), grid, *queries, block, **kwargs
+      )
+      return [
+          _pad_nodes(_pin_nodal_layout(x), *grid.nodal_padding) for x in results
+      ]
+
+    # A mesh may split only other axes, such as 'batch'. The kernel still has
+    # to be in a `shard_map`, unless the caller already is.
+    if (
+        grid.spmd_mesh is not None
+        and grid.spmd_mesh.size > 1
+        and not jax.sharding.get_abstract_mesh().manual_axes
+    ):
+      interpolate_all = jax.shard_map(
+          interpolate_all,
+          mesh=grid.spmd_mesh,
+          in_specs=P(),
+          out_specs=P(),
+          check_vma=False,
+      )
+    return interpolate_all([s.values for s in sources], queries, constants)
 
   z_axis = 'z' if semi_lagrangian_sharding.level_shards(mesh) > 1 else None
   if max_vertical_shift is None and lon.shape[0] == 1:
     z_axis = None
   query_spec = P(z_axis, 'x', 'y')
   value_spec = P(None, z_axis, 'x', 'y')
-  constants = [(s.nodes, s.reference) for s in sources]
   # Fields on the boundaries of the levels have one more level than can be split.
   # Every shard gets it.
   num_levels = lon.shape[0]
@@ -2785,22 +2816,20 @@ def _interpolate(
   ]
 
   def function(values, queries, constants):
-    values = [jnp.concatenate(x, axis=1) for x in values]
-
-    def make_sources(values):
-      return [
-          dataclasses.replace(s, values=x, nodes=nodes, reference=reference)
-          for s, x, (nodes, reference) in zip(sources, values, constants)
-      ]
-
-    values = [_pin_nodal_layout(x) for x in values]
+    values = [_pin_nodal_layout(jnp.concatenate(x, axis=1)) for x in values]
     queries = [_pin_nodal_layout(q) for q in queries]
-    results = _interpolate_shard(values, queries, make_sources, grid, **kwargs)
+    results = _interpolate_shard(
+        values,
+        queries,
+        functools.partial(make_sources, constants=constants),
+        grid,
+        **kwargs,
+    )
     return [_pin_nodal_layout(x) for x in results]
 
-  return semi_lagrangian_sharding.shard_map(
+  return jax.shard_map(
       function,
-      mesh,
+      mesh=mesh,
       in_specs=(
           [(value_spec, P(None, None, 'x', 'y'))] * len(sources),
           [query_spec] * 3,
