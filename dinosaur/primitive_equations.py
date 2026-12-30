@@ -851,6 +851,32 @@ class PrimitiveEquationsBase(time_integration.ImplicitExplicitODE):
     modal_terms = -div_sec_lat(u * scalar, v * scalar, self.coords.horizontal)
     return nodal_terms, modal_terms
 
+  @jax.named_call
+  def scalar_tendency(
+      self, scalar: Array, nodal_tendency: Array | float, aux_state: Any
+  ) -> Array:
+    """Computes the modal tendency of `scalar`.
+
+    Up to rounding this is `to_modal(nodal_tendency + a) + b` with the terms
+    `a, b = horizontal_scalar_advection(scalar, aux_state)`, but it needs one
+    Legendre transform less.
+
+    Args:
+      scalar: nodal values of the scalar.
+      nodal_tendency: nodal tendency due to all but horizontal advection.
+      aux_state: diagnostic state.
+
+    Returns:
+      The sum of both tendencies in the modal basis.
+    """
+    grid = self.coords.horizontal
+    u, v = aux_state.cos_lat_u
+    flux_u, flux_v = (x * scalar * grid.sec2_lat / grid.radius for x in (u, v))
+    tendency = grid.to_modal_with_longitudinal_derivative(
+        scalar * aux_state.divergence + nodal_tendency, -flux_u
+    )
+    return tendency - grid.sec_lat_d_dlat_cos2(grid.to_modal(flux_v))
+
   def _get_geopotential_diff(
       self,
       temperature_diff: Array,
@@ -905,11 +931,18 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
         sharding=sharding,
     )
 
+  def _nodal_cos_lat_grad_humidity(self, state: State) -> tuple[Array, Array]:
+    """Returns nodal values of `cosθ · ∇q`."""
+    grid = self.coords.horizontal
+    q = self._get_specific_humidity(state)
+    return grid.to_nodal(grid.cos_lat_grad(q, clip=False))
+
   @jax.named_call
   def divergence_tendency_due_to_humidity(
       self,
       state: State,
       aux_state: Any,
+      nodal_cos_lat_grad_q: tuple[Array, Array] | None = None,
   ) -> Array:
     """Computes divergence tendencies from geopotential and pressure terms.
 
@@ -922,6 +955,8 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     Args:
       state: spectral state of the system for which tendencies are computed.
       aux_state: diagnostic state with pre-computed nodal values.
+      nodal_cos_lat_grad_q: optional nodal values of `cosθ · ∇q`, computed if
+        not given.
 
     Returns:
       Divergence tendencies induced by moisture in geopotential and pressure
@@ -951,9 +986,8 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     )
     # corresponds to the term that differentiates the spatially dependent part
     # of reference virtual temperature.
-    q_modal = self._get_specific_humidity(state)
-    cos_lat_grad_q = self.coords.horizontal.cos_lat_grad(q_modal, clip=False)
-    nodal_cos_lat_grad_q = self.coords.horizontal.to_nodal(cos_lat_grad_q)
+    if nodal_cos_lat_grad_q is None:
+      nodal_cos_lat_grad_q = self._nodal_cos_lat_grad_humidity(state)
     coefficient = self.T_ref * (physics_specs.R_vapor - physics_specs.R)
     nodal_dot_term = (
         coefficient
@@ -991,12 +1025,12 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
       self,
       state: State,
       aux_state: Any,
+      nodal_cos_lat_grad_q: tuple[Array, Array] | None = None,
   ) -> Array:
     """Computes vorticity tendencies due to humidity."""
     physics_specs = self.physics_specs
-    q_modal = self._get_specific_humidity(state)
-    cos_lat_grad_q = self.coords.horizontal.cos_lat_grad(q_modal, clip=False)
-    nodal_cos_lat_grad_q = self.coords.horizontal.to_nodal(cos_lat_grad_q)
+    if nodal_cos_lat_grad_q is None:
+      nodal_cos_lat_grad_q = self._nodal_cos_lat_grad_humidity(state)
     nodal_cos_lat_grad_log_sp = aux_state.cos_lat_grad_log_sp
     coefficient = self.T_ref * (physics_specs.R_vapor - physics_specs.R)
     nodal_curl_term = (
@@ -1222,24 +1256,16 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     orography_tendency = self.orography_tendency()
 
     if self.humidity_key is not None:
+      grad_q = self._nodal_cos_lat_grad_humidity(state)
       humidity_vort_correction_tendency = (
-          self.vorticity_tendency_due_to_humidity(state, aux_state)
+          self.vorticity_tendency_due_to_humidity(state, aux_state, grad_q)
       )
       humidity_div_correction_tendency = (
-          self.divergence_tendency_due_to_humidity(state, aux_state)
+          self.divergence_tendency_due_to_humidity(state, aux_state, grad_q)
       )
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     # tendencies in nodal domain
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(aux_state)
@@ -1260,15 +1286,16 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     divergence_tendency = (
         divergence_dot + kinetic_energy_tendency + orography_tendency
     )
-    temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+    temperature_tendency = self.scalar_tendency(
+        aux_state.temperature_variation,
+        dT_dt_vertical + dT_dt_adiabatic,
+        aux_state,
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -1321,15 +1348,6 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
         aux_state, include_coriolis=False, include_pressure_gradient=False
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -1347,15 +1365,14 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency),
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )
@@ -1401,11 +1418,12 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     )
     orography_tendency = self.orography_tendency()
     if self.humidity_key is not None:
+      grad_q = self._nodal_cos_lat_grad_humidity(state)
       vorticity_dot += self.vorticity_tendency_due_to_humidity(
-          state, aux_state
+          state, aux_state, grad_q
       )
       divergence_dot += self.divergence_tendency_due_to_humidity(
-          state, aux_state
+          state, aux_state, grad_q
       )
     dT_dt_reference = self.nodal_temperature_vertical_tendency(
         aux_state, include_advection=False
@@ -3816,15 +3834,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(
         aux_state, nodal_surface_pressure, vertical_coeffs=vertical_coeffs
@@ -3853,17 +3862,20 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         + geopotential_tendency_residual
     )
     temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+        self.scalar_tendency(
+            aux_state.temperature_variation,
+            dT_dt_vertical + dT_dt_adiabatic,
+            aux_state,
+        )
         + self._implicit_temperature_complement(state)
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)[
         jnp.newaxis, ...
     ]
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -3902,15 +3914,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         include_pressure_gradient=False,
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -3934,15 +3937,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency)[jnp.newaxis, ...],
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )

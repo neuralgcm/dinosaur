@@ -348,6 +348,24 @@ class SphericalHarmonics:
     """Maps `x` from a nodal to modal representation."""
     raise NotImplementedError
 
+  def transform_with_longitudinal_derivative(
+      self, x: jax.Array, y: jax.Array
+  ) -> jax.Array:
+    """Maps `x + ∂y/∂λ` from a nodal to modal representation.
+
+    Subclasses can add the derivative before the Legendre transform, which
+    they then need to do only once.
+
+    Args:
+      x: nodal field.
+      y: nodal field of the same shape.
+
+    Returns:
+      The same, up to rounding, as
+      `transform(x) + longitudinal_derivative(transform(y))`.
+    """
+    return self.transform(x) + self.longitudinal_derivative(self.transform(y))
+
   def longitudinal_derivative(self, x: Array) -> Array:
     """Computes `∂x/∂λ` in the modal basis, where λ denotes longitude."""
     raise NotImplementedError
@@ -474,15 +492,21 @@ class RealSphericalHarmonics(SphericalHarmonics):
     return fpx
 
   def transform(self, x):
-    w = self.basis.w
-    f = self.basis.f
-    p = self.basis.p_fwd
-    wx = w * x
-    fwx = jax.named_call(einsum, name='fwd_fourier')('im,...ij->...mj', f, wx)
-    pfwx = jax.named_call(einsum, name='fwd_legendre')(
-        'mjl,...mj->...ml', p, fwx
+    return self._forward_legendre(self._forward_fourier(x))
+
+  def transform_with_longitudinal_derivative(self, x, y):
+    dy = self.longitudinal_derivative(self._forward_fourier(y))
+    return self._forward_legendre(self._forward_fourier(x) + dy)
+
+  def _forward_fourier(self, x):
+    return jax.named_call(einsum, name='fwd_fourier')(
+        'im,...ij->...mj', self.basis.f, self.basis.w * x
     )
-    return pfwx
+
+  def _forward_legendre(self, x):
+    return jax.named_call(einsum, name='fwd_legendre')(
+        'mjl,...mj->...ml', self.basis.p_fwd, x
+    )
 
   def longitudinal_derivative(self, x: Array) -> Array:
     return fourier.real_basis_derivative(x, axis=-2)  # pyrefly: ignore[bad-argument-type]
@@ -954,28 +978,39 @@ class FastSphericalHarmonics(SphericalHarmonics):
     return x
 
   def transform(self, x):
+    return self._forward_legendre(self._forward_fourier(x))
+
+  def transform_with_longitudinal_derivative(self, x, y):
+    mesh = self.spmd_mesh
+    dy = _stack_m(self._forward_fourier(y), mesh)
+    dy = _unstack_m(self.longitudinal_derivative(dy), mesh)
+    return self._forward_legendre(self._forward_fourier(x) + dy)
+
+  def _forward_fourier(self, x):
+    """Returns Fourier coefficients with a separate dimension for the sign."""
     mesh = self.spmd_mesh
     einsum_args = (self.reverse_einsum_arg_order, self.transform_precision)
 
     if self.resolved_fourier_method == 'fft':
       # quadrature weights are folded into the forward FFT scale
-      x = self._fourier_fft(x)
-    else:
-      x = self.basis.w * x
-      if self.stacked_fourier_transforms:
-        x = jax.named_call(_transform_einsum, name='fwd_fourier')(
-            'ism,...ij->...smj', self.basis.f, x, mesh, *einsum_args
-        )
-      else:
-        x = jax.named_call(_transform_einsum, name='fwd_fourier')(
-            'im,...ij->...mj', self.basis.f, x, mesh, *einsum_args
-        )
-        x = _unstack_m(x, mesh)
+      return self._fourier_fft(x)
+    x = self.basis.w * x
+    if self.stacked_fourier_transforms:
+      return jax.named_call(_transform_einsum, name='fwd_fourier')(
+          'ism,...ij->...smj', self.basis.f, x, mesh, *einsum_args
+      )
+    x = jax.named_call(_transform_einsum, name='fwd_fourier')(
+        'im,...ij->...mj', self.basis.f, x, mesh, *einsum_args
+    )
+    return _unstack_m(x, mesh)
+
+  def _forward_legendre(self, x):
+    mesh = self.spmd_mesh
+    einsum_args = (self.reverse_einsum_arg_order, self.transform_precision)
     x = jax.named_call(_transform_einsum, name='fwd_legendre')(
         'mjl,...smj->...sml', self.basis.p_fwd, x, mesh, *einsum_args
     )
-    x = _stack_m(x, mesh)
-    return x
+    return _stack_m(x, mesh)
 
   def longitudinal_derivative(self, x: Array) -> Array:
     return _fourier_derivative_for_real_basis_with_zero_imag(x, self.spmd_mesh)
@@ -1472,6 +1507,14 @@ class Grid:
         self.spherical_harmonics.transform, self.spmd_mesh
     )
     return pytree_utils.tree_map_over_nonscalars(f, z)  # pyrefly: ignore[bad-argument-type]
+
+  @jax.named_call
+  def to_modal_with_longitudinal_derivative(self, x: Array, y: Array) -> Array:
+    """Returns `to_modal(x) + d_dlon(to_modal(y))`, but faster."""
+    x, padding = _vertical_pad(x, self.spmd_mesh)
+    y, _ = _vertical_pad(y, self.spmd_mesh)
+    transform = self.spherical_harmonics.transform_with_longitudinal_derivative
+    return _vertical_crop(transform(x, y), padding)
 
   @jax.named_call
   def laplacian(self, x: Array) -> jnp.ndarray:
