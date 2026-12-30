@@ -15,9 +15,12 @@
 """Tests for spherical_harmonic."""
 
 import functools
+import math
+import re
 from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 from dinosaur import spherical_harmonic
 import jax
 from jax import config
@@ -43,6 +46,17 @@ def random_modal_state(grid, seed=0):
     array = array + 1j * rs.normal(size=grid.mask.shape)
   array *= grid.mask / (l + 1) ** 2
   return array
+
+
+class _PaddedSphericalHarmonics(spherical_harmonic.FastSphericalHarmonics):
+  """Pads the nodal shape to a multiple of 8, also without sharding."""
+
+  @functools.cached_property
+  def nodal_shape(self):
+    return tuple(-(-n // 8) * 8 for n in self.nodal_limits)
+
+
+chex.set_n_cpu_devices(8)  # set at top level so it works in pytest
 
 
 class SphericalHarmonicTest(parameterized.TestCase):
@@ -290,9 +304,7 @@ class GridTest(parameterized.TestCase):
     self.assertIn(harmonics.resolved_fourier_method, ['matmul', 'fft'])
     # the fft path is incompatible with nodal padding, so padded shapes must
     # never resolve to it by default
-    padded = spherical_harmonic.FastSphericalHarmonics(
-        32, 33, 96, 48, base_shape_multiple=8
-    )
+    padded = _PaddedSphericalHarmonics(32, 33, 97, 48)
     self.assertEqual(padded.resolved_fourier_method, 'matmul')
 
   @parameterized.product(
@@ -655,9 +667,7 @@ class GridTest(parameterized.TestCase):
         total_wavenumbers=23,
         longitude_nodes=68,
         latitude_nodes=34,
-        spherical_harmonics_impl=functools.partial(
-            spherical_harmonic.FastSphericalHarmonics, nodal_shape_multiple=8
-        ),
+        spherical_harmonics_impl=_PaddedSphericalHarmonics,
     )
     self.assertEqual(padded.nodal_shape, (72, 40))
     self.assertEqual(padded.nodal_padding, (4, 6))
@@ -694,65 +704,162 @@ class GridTest(parameterized.TestCase):
       self.assertIs(grid.pad_nodal(values), values)
       np.testing.assert_array_equal(grid.zero_nodal_padding(values), values)
 
-  def testFastSphericalHarmonicsNodalShapeMultiple(self):
-    x_shards = 2 if len(jax.devices()) >= 2 else 1
-    mesh = jax.sharding.Mesh(
-        np.array(jax.devices()[:x_shards]).reshape(1, x_shards, 1),
-        ['z', 'x', 'y'],
+  @parameterized.parameters(
+      dict(impl=spherical_harmonic.RealSphericalHarmonics),
+      dict(impl=spherical_harmonic.FastSphericalHarmonics),
+      dict(
+          impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics, fourier_method='fft'
+          )
+      ),
+      dict(
+          impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics,
+              stacked_fourier_transforms=True,
+          )
+      ),
+      dict(impl=spherical_harmonic.FastSphericalHarmonics, sharded=True),
+      dict(
+          impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics, transpose_levels=True
+          ),
+          sharded=True,
+      ),
+  )
+  def testToModalWithLongitudinalDerivative(self, impl, sharded=False):
+    mesh = None
+    if sharded:
+      if len(jax.devices()) < 8:
+        self.skipTest('needs 8 devices')
+      devices = np.array(jax.devices()[:8]).reshape(2, 2, 2)
+      mesh = jax.sharding.Mesh(devices, axis_names=['z', 'x', 'y'])
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=impl, spmd_mesh=mesh
     )
-    t63 = spherical_harmonic.Grid.T63(
-        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
-        spmd_mesh=mesh,
-    )
-    self.assertEqual(t63.nodal_shape, (192, 96))
-    self.assertEqual(t63.nodal_padding, (0, 0))
-    expected_modal = (128, 72) if x_shards > 1 else (128, 65)
-    self.assertEqual(t63.modal_shape, expected_modal)
+    rng = np.random.default_rng(0)
+    # The number of levels is odd to test padding.
+    x, y = jnp.asarray(rng.normal(size=(2, 5) + grid.nodal_shape), jnp.float32)
+    actual = grid.to_modal_with_longitudinal_derivative(x, y)
+    expected = grid.to_modal(x) + grid.d_dlon(grid.to_modal(y))
+    np.testing.assert_allclose(actual, expected, atol=1e-4)
 
-    # A sharded grid keeps its default nodal padding (a multiple of 8 per
-    # shard, like the modal shape) unless `nodal_shape_multiple` is given.
-    sharded = dict(
+  @parameterized.parameters(
+      dict(x=2, y=1, nodal_shape=(68, 34), modal_shape=(64, 24)),
+      dict(x=1, y=4, nodal_shape=(68, 36), modal_shape=(48, 32)),
+      dict(x=8, y=1, nodal_shape=(72, 34), modal_shape=(128, 24)),
+  )
+  def testFastSphericalHarmonicsShapes(self, x, y, nodal_shape, modal_shape):
+    if len(jax.devices()) < x * y:
+      raise absltest.unittest.SkipTest(f'needs {x * y} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[: x * y]).reshape(1, x, y), ['z', 'x', 'y']
+    )
+    harmonics = spherical_harmonic.FastSphericalHarmonics(
         longitude_nodes=68,
         latitude_nodes=34,
         longitude_wavenumbers=22,
         total_wavenumbers=23,
         spmd_mesh=mesh,
     )
-    default = spherical_harmonic.FastSphericalHarmonics(**sharded)
-    unpadded = spherical_harmonic.FastSphericalHarmonics(
-        nodal_shape_multiple=1, **sharded
-    )
-    if x_shards > 1:
-      self.assertEqual(default.base_shape_multiple, 8)
-      self.assertEqual(default.nodal_shape_multiple, 8)
-      self.assertEqual(default.nodal_shape, (80, 40))
-      self.assertEqual(unpadded.nodal_shape, (68, 34))
-      self.assertEqual(unpadded.nodal_padding, (0, 0))
-    else:
-      self.assertEqual(default.nodal_shape, (68, 34))
-    self.assertEqual(unpadded.modal_shape, default.modal_shape)
+    self.assertEqual(harmonics.nodal_shape, nodal_shape)
+    self.assertEqual(harmonics.modal_shape, modal_shape)
 
-    # The nodal padding follows an explicit base_shape_multiple.
-    padded_legacy = spherical_harmonic.FastSphericalHarmonics(
-        longitude_nodes=94,
-        latitude_nodes=47,
-        longitude_wavenumbers=32,
-        total_wavenumbers=32,
-        base_shape_multiple=8,
+  @parameterized.product(
+      mesh_shape=[(1, 1, 4), (2, 2, 1), (4, 1, 2), (2, 2, 2)],
+      fourier_method=['matmul', 'fft'],
+      levels=[None, 1, 6, 8],
+  )
+  def testTransposeLevels(self, mesh_shape, fourier_method, levels):
+    self.enter_context(jax.enable_x64(False))
+    size = math.prod(mesh_shape)
+    if len(jax.devices()) < size:
+      self.skipTest(f'needs {size} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:size]).reshape(mesh_shape), ['z', 'x', 'y']
     )
-    self.assertEqual(padded_legacy.nodal_shape, (96, 48))
-    self.assertEqual(padded_legacy.nodal_padding, (2, 1))
+    harmonics = functools.partial(
+        spherical_harmonic.FastSphericalHarmonics,
+        base_shape_multiple=1,
+        fourier_method=fourier_method,
+        stacked_fourier_transforms=False,
+    )
+    reference = spherical_harmonic.Grid.T21(spherical_harmonics_impl=harmonics)
+    grid = spherical_harmonic.Grid.T21(
+        spherical_harmonics_impl=functools.partial(
+            harmonics, transpose_levels=True
+        ),
+        spmd_mesh=mesh,
+    )
+    shape = () if levels is None else (levels,)
+    rng = np.random.default_rng(0)
+    nodal = jnp.asarray(rng.normal(size=shape + grid.nodal_shape), jnp.float32)
+    m, l = reference.modal_shape
 
-    # Explicit nodal_shape_multiple controls nodal rounding independently.
-    padded_nodal = spherical_harmonic.FastSphericalHarmonics(
-        longitude_nodes=94,
-        latitude_nodes=47,
-        longitude_wavenumbers=32,
-        total_wavenumbers=32,
-        nodal_shape_multiple=8,
+    actual = jax.jit(grid.to_modal)(nodal)
+    expected = reference.to_modal(nodal)
+    np.testing.assert_allclose(actual[..., :m, :l], expected, atol=1e-5)
+    np.testing.assert_allclose(
+        jax.jit(grid.to_nodal)(actual), reference.to_nodal(expected), atol=2e-5
     )
-    self.assertEqual(padded_nodal.nodal_shape, (96, 48))
-    self.assertEqual(padded_nodal.modal_shape, (64, 32))
+
+    cotangent = jax.grad(lambda x: (grid.to_modal(x) ** 2).sum())(nodal)
+    expected = jax.grad(lambda x: (reference.to_modal(x) ** 2).sum())(nodal)
+    np.testing.assert_allclose(cotangent, expected, atol=1e-5)
+
+    ensemble = jnp.stack([nodal, 2 * nodal, -nodal])
+    np.testing.assert_allclose(
+        jax.jit(jax.vmap(grid.to_modal))(ensemble)[..., :m, :l],
+        jax.vmap(reference.to_modal)(ensemble),
+        atol=2e-5,
+    )
+
+  @parameterized.parameters(
+      dict(shape=(1, 1, 4), expected=True),
+      dict(shape=(1, 1, 2), expected=False),
+      dict(shape=(2, 1, 4), expected=False),
+      dict(shape=(4, 1, 1), expected=False),
+      dict(shape=(1, 1, 4), wavenumbers=255, expected=False),
+      dict(shape=(1, 1, 8), wavenumbers=255, expected=True),
+  )
+  def testTransposeLevelsDefault(self, shape, expected, wavenumbers=127):
+    size = math.prod(shape)
+    if len(jax.devices()) < size:
+      self.skipTest(f'needs {size} devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:size]).reshape(shape), ['z', 'x', 'y']
+    )
+    grid = spherical_harmonic.Grid(
+        longitude_wavenumbers=wavenumbers,
+        total_wavenumbers=wavenumbers + 1,
+        longitude_nodes=3 * wavenumbers + 3,
+        latitude_nodes=(3 * wavenumbers + 3) // 2,
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+        spmd_mesh=mesh,
+    )
+    self.assertEqual(grid.spherical_harmonics.transpose_levels, expected)
+
+  def testTransposeLevelsPrecision(self):
+    if len(jax.devices()) < 4:
+      self.skipTest('needs 4 devices')
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:4]).reshape(1, 1, 4), ['z', 'x', 'y']
+    )
+    precisions = []
+    for transpose_levels, spmd_mesh in [(True, mesh), (False, None)]:
+      grid = spherical_harmonic.Grid.T21(
+          spherical_harmonics_impl=functools.partial(
+              spherical_harmonic.FastSphericalHarmonics,
+              transform_precision='tensorfloat32',
+              transpose_levels=transpose_levels,
+          ),
+          spmd_mesh=spmd_mesh,
+      )
+      nodal = jnp.ones((8,) + grid.nodal_shape, jnp.float32)
+      round_trip = lambda x: grid.to_nodal(grid.to_modal(x))  # pylint: disable=cell-var-from-loop
+      jaxpr = str(jax.make_jaxpr(round_trip)(nodal))
+      precisions.append(re.findall('precision=.*', jaxpr))
+    self.assertLen(precisions[0], 4)
+    self.assertEqual(*precisions)
 
   @parameterized.product(
       grid_ctor=[

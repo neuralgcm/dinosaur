@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from dinosaur import coordinate_systems
 from dinosaur import hybrid_coordinates
@@ -851,6 +851,32 @@ class PrimitiveEquationsBase(time_integration.ImplicitExplicitODE):
     modal_terms = -div_sec_lat(u * scalar, v * scalar, self.coords.horizontal)
     return nodal_terms, modal_terms
 
+  @jax.named_call
+  def scalar_tendency(
+      self, scalar: Array, nodal_tendency: Array | float, aux_state: Any
+  ) -> Array:
+    """Computes the modal tendency of `scalar`.
+
+    Up to rounding this is `to_modal(nodal_tendency + a) + b` with the terms
+    `a, b = horizontal_scalar_advection(scalar, aux_state)`, but it needs one
+    Legendre transform less.
+
+    Args:
+      scalar: nodal values of the scalar.
+      nodal_tendency: nodal tendency due to all but horizontal advection.
+      aux_state: diagnostic state.
+
+    Returns:
+      The sum of both tendencies in the modal basis.
+    """
+    grid = self.coords.horizontal
+    u, v = aux_state.cos_lat_u
+    flux_u, flux_v = (x * scalar * grid.sec2_lat / grid.radius for x in (u, v))
+    tendency = grid.to_modal_with_longitudinal_derivative(
+        scalar * aux_state.divergence + nodal_tendency, -flux_u
+    )
+    return tendency - grid.sec_lat_d_dlat_cos2(grid.to_modal(flux_v))
+
   def _get_geopotential_diff(
       self,
       temperature_diff: Array,
@@ -1231,15 +1257,6 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     # tendencies in nodal domain
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(aux_state)
@@ -1260,15 +1277,16 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     divergence_tendency = (
         divergence_dot + kinetic_energy_tendency + orography_tendency
     )
-    temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+    temperature_tendency = self.scalar_tendency(
+        aux_state.temperature_variation,
+        dT_dt_vertical + dT_dt_adiabatic,
+        aux_state,
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -1321,15 +1339,6 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
         aux_state, include_coriolis=False, include_pressure_gradient=False
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -1347,15 +1356,14 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency),
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )
@@ -2058,6 +2066,37 @@ def _semi_lagrangian_nonadvective_and_velocities(
   return tendency, base.nodal_velocities(equation, modal_only, aux_state)
 
 
+def transport_vertical_nodes(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> semi_lagrangian.VerticalNodes:
+  """The levels between which semi-Lagrangian transport interpolates."""
+  if isinstance(equation, SemiLagrangianPrimitiveEquationsHybrid):
+    return equation._reference_vertical_nodes
+  return equation._vertical_nodes
+
+
+def resolve_max_vertical_shift(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> int | None:
+  """The vertical limit in levels, also if the equation has 'auto'."""
+  if equation.max_vertical_shift != 'auto':
+    return equation.max_vertical_shift
+  centers = transport_vertical_nodes(equation).centers
+  return semi_lagrangian.default_max_vertical_shift(centers)
+
+
+def _validate_limits(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+) -> None:
+  semi_lagrangian.validate_window_shift('max_lat_shift', equation.max_lat_shift)
+  semi_lagrangian.validate_window_shift(
+      'max_vertical_shift', resolve_max_vertical_shift(equation)
+  )
+
+
 def _semi_lagrangian_departure_points(
     equation: SemiLagrangianPrimitiveEquations
     | SemiLagrangianPrimitiveEquationsHybrid,
@@ -2080,7 +2119,7 @@ def _semi_lagrangian_departure_points(
           initial_guess=None if no_guess else initial_guess.full,
           method=equation.interpolation_method,
           max_lat_shift=equation.max_lat_shift,
-          max_vertical_shift=equation.max_vertical_shift,
+          max_vertical_shift=resolve_max_vertical_shift(equation),
       ),
       horizontal=semi_lagrangian.horizontal_departure_points(
           velocities.u_mean,
@@ -2200,7 +2239,7 @@ def _transport_winds_temperature_and_tracers(
   grid = equation.coords.horizontal
   options = dict(
       vertical_order=equation.vertical_interpolation_order,
-      max_vertical_shift=equation.max_vertical_shift,
+      max_vertical_shift=resolve_max_vertical_shift(equation),
   )
   wind_options = dict(
       planetary_rotation_rate=equation._planetary_rotation_rate, **options
@@ -2294,7 +2333,7 @@ def _transport_winds_temperature_and_tracers(
         vertical_nodes,
         interpolator(limited=False, order='linear'),
         vertical_order='linear',
-        max_vertical_shift=equation.max_vertical_shift,
+        max_vertical_shift=resolve_max_vertical_shift(equation),
     )
   return u, v, temperature_variation, transported_tracers, low_order_tracers
 
@@ -2383,16 +2422,16 @@ def _transport_state(
     vertical_nodes: semi_lagrangian.VerticalNodes,
     *,
     predictor_stage: bool,
-    with_low_order_tracers: bool,
+    low_order_tracers: Sequence[str] = (),
 ) -> tuple[State, dict[str, jnp.ndarray]]:
   """Transports a state; see the two `_semi_lagrangian_transport*` functions.
 
-  Returns `(state, low_order_nodal_tracers)`; the dict is empty unless
-  `with_low_order_tracers`.
+  Returns `(state, low_order_nodal_tracers)`; the dict holds the nodal tracers
+  in `low_order_tracers`.
   """
   passthrough_tracers = {}
   # The low-order fields need every nodal tracer transported.
-  if not with_low_order_tracers and _passive_tracers_skip_transport(
+  if not low_order_tracers and _passive_tracers_skip_transport(
       equation, predictor_stage=predictor_stage
   ):
     state, passthrough_tracers = _split_passive_tracers(equation, state)
@@ -2404,6 +2443,11 @@ def _transport_state(
   nodal_names = [
       name for name in state.tracers if name in equation.nodal_tracers
   ]
+  low_order_names = [name for name in nodal_names if name in low_order_tracers]
+  # The tracers with a low-order interpolation have to be the last ones.
+  nodal_names = [
+      name for name in nodal_names if name not in low_order_names
+  ] + low_order_names
   u, v = spherical_harmonic.vor_div_to_uv_nodal(
       grid, state.vorticity, state.divergence, clip=False
   )
@@ -2422,7 +2466,7 @@ def _transport_state(
           v,
           grid.to_nodal(state.temperature_variation),
           tracers,
-          num_low_order=len(nodal_names) if with_low_order_tracers else 0,
+          num_low_order=len(low_order_names),
       )
   )
   log_surface_pressure = _transport_log_surface_pressure(
@@ -2443,15 +2487,10 @@ def _transport_state(
   nodal_tracers = {
       name: tracers[num_modal + i] for i, name in enumerate(nodal_names)
   }
-  low_order_tracers = {
-      name: low_order[i]
-      for i, name in enumerate(nodal_names)
-      if with_low_order_tracers
-  }
   result = transported.replace(
       tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers}
   )
-  return result, low_order_tracers
+  return result, dict(zip(low_order_names, low_order))
 
 
 def _semi_lagrangian_transport(
@@ -2487,7 +2526,6 @@ def _semi_lagrangian_transport(
       departure,
       vertical_nodes,
       predictor_stage=predictor_stage,
-      with_low_order_tracers=False,
   )
   return transported
 
@@ -2498,11 +2536,12 @@ def _semi_lagrangian_transport_with_low_order_tracers(
     state: State,
     departure: PrimitiveDeparturePoints,
     vertical_nodes: semi_lagrangian.VerticalNodes,
+    tracers: Sequence[str] | None,
 ) -> tuple[State, dict[str, jnp.ndarray]]:
   """Transports `state` and also interpolates its nodal tracers to low order.
 
   The first result is that of `_semi_lagrangian_transport`. The second holds,
-  for every tracer in `equation.nodal_tracers`, its trilinear (unlimited)
+  for every tracer in `tracers`, its trilinear (unlimited)
   interpolation at the same departure points. A tracer mass fixer of the
   Bermejo-Conde type weights its correction by the difference between the
   two interpolants; computing both here shares the stencil search and the
@@ -2513,6 +2552,8 @@ def _semi_lagrangian_transport_with_low_order_tracers(
     state: state-like pytree to transport.
     departure: departure points.
     vertical_nodes: vertical nodes the trajectories are expressed in.
+    tracers: names of the nodal tracers to interpolate to low order, by
+      default all of them.
 
   Returns:
     `(transported_state, low_order_nodal_tracers)`.
@@ -2523,8 +2564,88 @@ def _semi_lagrangian_transport_with_low_order_tracers(
       departure,
       vertical_nodes,
       predictor_stage=False,
-      with_low_order_tracers=True,
+      low_order_tracers=equation.nodal_tracers if tracers is None else tracers,
   )
+
+
+def _validate_mass_fixed_tracers(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+):
+  if not equation.mass_fixed_tracers:
+    return
+  if not set(equation.mass_fixed_tracers) <= set(equation.nodal_tracers):
+    raise ValueError(
+        'mass_fixed_tracers must be nodal_tracers, got '
+        f'{equation.mass_fixed_tracers=} and {equation.nodal_tracers=}'
+    )
+  if (
+      equation.interpolation_order == 'linear'
+      and equation.vertical_interpolation_order == 'linear'
+  ):
+    raise ValueError(
+        'mass_fixed_tracers requires cubic interpolation, because it corrects '
+        'the difference from linear interpolation'
+    )
+
+
+def _semi_lagrangian_transport_and_mass_fixer(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+    state: State,
+    departure: PrimitiveDeparturePoints,
+    layer_mass: Callable[[Array], Array],
+) -> tuple[State, Callable[[State, State], State]]:
+  """Transports `state`, and returns a function that restores tracer means.
+
+  Transport moves tracers without the effect of divergence on the mass of the
+  layers, which is only complete after the implicit solve. So the mass is
+  compared between the start and the end of the step. It is relative to the mass
+  of the atmosphere, because the tracers should not make up for errors of that.
+
+  Args:
+    equation: the semi-Lagrangian equation.
+    state: state-like pytree to transport.
+    departure: departure points.
+    layer_mass: function that returns the mass per area of the layers for a
+      nodal surface pressure.
+
+  Returns:
+    `(transported_state, fixer)`, where `fixer` gets the states at the start
+    and at the end of the step.
+  """
+  grid = equation.coords.horizontal
+  names = equation.mass_fixed_tracers
+  transported, low_order = (
+      equation.semi_lagrangian_transport_with_low_order_tracers(
+          state, departure, names
+      )
+  )
+
+  def relative_cell_mass(x: State) -> Array:
+    surface_pressure = jnp.exp(grid.to_nodal(x.log_surface_pressure))
+    mass = layer_mass(surface_pressure) * grid.quadrature_weights
+    mass = grid.zero_nodal_padding(mass)
+    return (mass / jnp.sum(mass)).astype(surface_pressure.dtype)
+
+  def fixer(initial: State, final: State) -> State:
+    initial_mass = relative_cell_mass(initial)
+    final_mass = relative_cell_mass(final)
+    tracers = dict(final.tracers)
+    for k in names:
+      before, after = state.tracers[k], transported.tracers[k]
+      # Both masses sum to one, so subtracting a constant only reduces rounding
+      # errors, which would matter for well-mixed tracers.
+      offset = jax.lax.stop_gradient(jnp.mean(before))
+      excess = jnp.sum(
+          (after - offset) * final_mass - (before - offset) * initial_mass
+      )
+      tracers[k] = tracers[k] + semi_lagrangian.bermejo_conde_correction(
+          after, low_order[k], excess, final_mass
+      )
+    return final.replace(tracers=tracers)
+
+  return transported, fixer
 
 
 @dataclasses.dataclass
@@ -2583,6 +2704,16 @@ class SemiLagrangianPrimitiveEquations(
       once per step where the dynamical coupling terms need them, so the
       coupling sees the spectrally truncated field while storage and
       transport stay nodal.
+    mass_fixed_tracers: names of the nodal tracers whose global mean every step
+      restores, with the fixer of Bermejo & Conde (see
+      `semi_lagrangian.bermejo_conde_correction`). Interpolation does not
+      conserve the mass of a tracer, and the quasi-monotone limiter
+      systematically creates mass at sharp minima. What is conserved is the
+      mean weighted by the mass of air. The total mass of a tracer still
+      changes by the same factor as that of the atmosphere, which this does
+      not fix. Sources from other equations (see
+      `time_integration.compose_equations`) are kept. Changes from step
+      filters are not corrected.
     terrain_smoothed_log_sp: if True (default), transport interpolates the
       smoothed variable `ln pₛ + Φₛ/(R·T̄)` instead of `ln pₛ`, and the
       static field's advection `v̄·∇(Φₛ/(R·T̄))` joins the explicit forcing,
@@ -2633,16 +2764,22 @@ class SemiLagrangianPrimitiveEquations(
       operating points (approaching the convergence margin
       dt·max‖∇V‖ < 1) also need at least 2: the warm start cannot rescue
       a barely-contracting iteration.
-    interpolation_method: 'gather', 'matmul', or None (auto-selects 'matmul'
-      on TPU or when `coords.spmd_mesh` shards a spatial axis, and 'gather'
-      otherwise).
+    interpolation_method: 'gather', 'pallas' or None, which selects 'pallas' on
+      TPU and 'gather' elsewhere (see `semi_lagrangian.interpolate_3d`).
     max_lat_shift: maximum meridional displacement per step, in latitude
       cells: departure points further from their arrival row are clamped to
-      this window (and trajectory midpoints to half of it) on every
-      interpolation method, and 'matmul' builds its stencils in it (see
-      `semi_lagrangian.interpolate_3d`). None disables the limit.
+      this window (and trajectory midpoints to half of it) by every
+      interpolation method (see `semi_lagrangian.interpolate_3d`). None
+      disables the limit, which 'pallas' does not support. The
+      default of 2 allows for a wind of two cells per time step: 115 m/s with
+      steps of 30 minutes and cells of 104 km. Raise it for relatively longer
+      steps. `semi_lagrangian_limits.limits_for_speeds` chooses it for a time
+      step.
     max_vertical_shift: maximum vertical displacement per step, in levels,
-      with the same meaning (None disables the limit).
+      with the same meaning (None disables the limit). 'auto' is the number of
+      levels in 180 hPa, which allows for 10 Pa/s with steps of 30 minutes: 6
+      of 32 or 13 of 64 of ECMWF's levels. Compare both limits with the
+      displacements of a state by `semi_lagrangian_limits.displacements`.
   """
 
 
@@ -2653,6 +2790,9 @@ class SemiLagrangianPrimitiveEquations(
   interpolation_order: str = dataclasses.field(default='cubic', kw_only=True)
   monotone_tracers: bool = dataclasses.field(default=False, kw_only=True)
   nodal_tracers: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
+  mass_fixed_tracers: tuple[str, ...] = dataclasses.field(
+      default=(), kw_only=True
+  )
   departure_iterations: int = dataclasses.field(default=1, kw_only=True)
   terrain_smoothed_log_sp: bool = dataclasses.field(
       default=True, kw_only=True
@@ -2665,10 +2805,10 @@ class SemiLagrangianPrimitiveEquations(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
-  max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+  max_vertical_shift: int | None | Literal['auto'] = dataclasses.field(
+      default='auto', kw_only=True
   )
 
   def __post_init__(self):
@@ -2677,11 +2817,9 @@ class SemiLagrangianPrimitiveEquations(
       raise ValueError(f'unknown {self.coriolis_mode=}')
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
+    _validate_mass_fixed_tracers(self)
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    semi_lagrangian.validate_window_shift('max_lat_shift', self.max_lat_shift)
-    semi_lagrangian.validate_window_shift(
-        'max_vertical_shift', self.max_vertical_shift
-    )
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
@@ -2695,6 +2833,10 @@ class SemiLagrangianPrimitiveEquations(
   explicit_terms = (
       time_integration.SemiLagrangianImplicitExplicitODE.explicit_terms
   )
+
+  def _layer_mass(self, surface_pressure: Array) -> Array:
+    thickness = self.coords.vertical.layer_thickness
+    return thickness[:, np.newaxis, np.newaxis] * surface_pressure
 
   @property
   def _vertical_nodes(self) -> semi_lagrangian.VerticalNodes:
@@ -2764,22 +2906,34 @@ class SemiLagrangianPrimitiveEquations(
       self,
       state: State,
       departure: PrimitiveDeparturePoints,
+      tracers: Sequence[str] | None = None,
   ) -> tuple[State, dict[str, jnp.ndarray]]:
     """Transports `state` and also interpolates its nodal tracers to low order.
 
     Args:
       state: modal state-like pytree to transport.
       departure: departure points from `departure_points`.
+      tracers: names of the nodal tracers to interpolate to low order, by
+        default all of them.
 
     Returns:
       `(transported, low_order_nodal_tracers)`: what
       `semi_lagrangian_transport` returns, and for every tracer in
-      `nodal_tracers` its trilinear, unlimited interpolation at the same
+      `tracers` its trilinear, unlimited interpolation at the same
       departure points (the low-order interpolant a Bermejo-Conde type mass
       fixer compares the transported tracer with).
     """
     return _semi_lagrangian_transport_with_low_order_tracers(
-        self, state, departure, self._vertical_nodes
+        self, state, departure, self._vertical_nodes, tracers
+    )
+
+  def semi_lagrangian_transport_and_fixer(
+      self, state: State, departure: PrimitiveDeparturePoints
+  ) -> tuple[State, Callable[[State, State], State]]:
+    if not self.mass_fixed_tracers:
+      return super().semi_lagrangian_transport_and_fixer(state, departure)
+    return _semi_lagrangian_transport_and_mass_fixer(
+        self, state, departure, self._layer_mass
     )
 
 
@@ -3816,15 +3970,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
 
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(aux_state)
     dT_dt_adiabatic = self.nodal_temperature_adiabatic_tendency(
         aux_state, nodal_surface_pressure, vertical_coeffs=vertical_coeffs
@@ -3853,17 +3998,20 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         + geopotential_tendency_residual
     )
     temperature_tendency = (
-        to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical + dT_dt_adiabatic)
-        + dT_dt_horizontal_modal
+        self.scalar_tendency(
+            aux_state.temperature_variation,
+            dT_dt_vertical + dT_dt_adiabatic,
+            aux_state,
+        )
         + self._implicit_temperature_complement(state)
     )
     log_surface_pressure_tendency = to_modal_fn(log_sp_tendency)[
         jnp.newaxis, ...
     ]
     tracers_tendency = jax.tree_util.tree_map(
-        lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+        functools.partial(self.scalar_tendency, aux_state=aux_state),
+        aux_state.tracers,
         tracers_vertical_nodal,
-        tracers_horizontal_nodal_and_modal,
     )
     tendency = State(
         vorticity=vorticity_tendency,  # pyrefly: ignore[unexpected-keyword]
@@ -3902,15 +4050,6 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
         include_pressure_gradient=False,
     )
     kinetic_energy_tendency = self.kinetic_energy_tendency(aux_state)
-    horizontal_tendency_fn = functools.partial(
-        self.horizontal_scalar_advection, aux_state=aux_state
-    )
-    dT_dt_horizontal_nodal, dT_dt_horizontal_modal = horizontal_tendency_fn(
-        aux_state.temperature_variation
-    )
-    tracers_horizontal_nodal_and_modal = jax.tree_util.tree_map(
-        horizontal_tendency_fn, aux_state.tracers
-    )
     dT_dt_vertical = self.nodal_temperature_vertical_tendency(
         aux_state, include_reference=False
     )
@@ -3934,15 +4073,14 @@ class PrimitiveEquationsHybrid(PrimitiveEquationsBase):
     tendency = State(
         vorticity=vorticity_dot,
         divergence=divergence_dot + kinetic_energy_tendency,
-        temperature_variation=(
-            to_modal_fn(dT_dt_horizontal_nodal + dT_dt_vertical)
-            + dT_dt_horizontal_modal
+        temperature_variation=self.scalar_tendency(
+            aux_state.temperature_variation, dT_dt_vertical, aux_state
         ),
         log_surface_pressure=to_modal_fn(log_sp_tendency)[jnp.newaxis, ...],
         tracers=jax.tree_util.tree_map(
-            lambda x, y_z: to_modal_fn(x + y_z[0]) + y_z[1],
+            functools.partial(self.scalar_tendency, aux_state=aux_state),
+            aux_state.tracers,
             tracers_vertical_nodal,
-            tracers_horizontal_nodal_and_modal,
         ),
         sim_time=None if state.sim_time is None else 0.0,
     )
@@ -4313,6 +4451,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
   interpolation_order: str = dataclasses.field(default='cubic', kw_only=True)
   monotone_tracers: bool = dataclasses.field(default=False, kw_only=True)
   nodal_tracers: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
+  mass_fixed_tracers: tuple[str, ...] = dataclasses.field(
+      default=(), kw_only=True
+  )
   departure_iterations: int = dataclasses.field(default=1, kw_only=True)
   terrain_smoothed_log_sp: bool = dataclasses.field(
       default=True, kw_only=True
@@ -4325,10 +4466,10 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       dataclasses.field(default=None, kw_only=True)
   )
   max_lat_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+      default=semi_lagrangian.DEFAULT_MAX_LAT_SHIFT, kw_only=True
   )
-  max_vertical_shift: int | None = dataclasses.field(
-      default=semi_lagrangian.DEFAULT_MAX_SHIFT, kw_only=True
+  max_vertical_shift: int | None | Literal['auto'] = dataclasses.field(
+      default='auto', kw_only=True
   )
 
   def __post_init__(self):
@@ -4337,11 +4478,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       raise ValueError(f'unknown {self.coriolis_mode=}')
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
+    _validate_mass_fixed_tracers(self)
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
-    semi_lagrangian.validate_window_shift('max_lat_shift', self.max_lat_shift)
-    semi_lagrangian.validate_window_shift(
-        'max_vertical_shift', self.max_vertical_shift
-    )
+    _validate_limits(self)
 
   @property
   def _planetary_rotation_rate(self) -> float | None:
@@ -4355,6 +4494,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
   explicit_terms = (
       time_integration.SemiLagrangianImplicitExplicitODE.explicit_terms
   )
+
+  def _layer_mass(self, surface_pressure: Array) -> Array:
+    return self.nondim_levels.layer_thickness(surface_pressure)
 
   @jax.named_call
   def nonadvective_terms(self, state: State) -> State:
@@ -4417,22 +4559,34 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       self,
       state: State,
       departure: PrimitiveDeparturePoints,
+      tracers: Sequence[str] | None = None,
   ) -> tuple[State, dict[str, jnp.ndarray]]:
     """Transports `state` and also interpolates its nodal tracers to low order.
 
     Args:
       state: modal state-like pytree to transport.
       departure: departure points from `departure_points`.
+      tracers: names of the nodal tracers to interpolate to low order, by
+        default all of them.
 
     Returns:
       `(transported, low_order_nodal_tracers)`: what
       `semi_lagrangian_transport` returns, and for every tracer in
-      `nodal_tracers` its trilinear, unlimited interpolation at the same
+      `tracers` its trilinear, unlimited interpolation at the same
       departure points (the low-order interpolant a Bermejo-Conde type mass
       fixer compares the transported tracer with).
     """
     return _semi_lagrangian_transport_with_low_order_tracers(
-        self, state, departure, self._reference_vertical_nodes
+        self, state, departure, self._reference_vertical_nodes, tracers
+    )
+
+  def semi_lagrangian_transport_and_fixer(
+      self, state: State, departure: PrimitiveDeparturePoints
+  ) -> tuple[State, Callable[[State, State], State]]:
+    if not self.mass_fixed_tracers:
+      return super().semi_lagrangian_transport_and_fixer(state, departure)
+    return _semi_lagrangian_transport_and_mass_fixer(
+        self, state, departure, self._layer_mass
     )
 
 

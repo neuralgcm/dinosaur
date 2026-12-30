@@ -17,6 +17,7 @@ import functools
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import chex
 from dinosaur import coordinate_systems
 from dinosaur import hybrid_coordinates
@@ -26,7 +27,8 @@ from dinosaur import primitive_equations_states
 from dinosaur import pytree_utils
 from dinosaur import scales
 from dinosaur import semi_lagrangian
-from dinosaur import semi_lagrangian_matmul
+from dinosaur import semi_lagrangian_gather
+from dinosaur import semi_lagrangian_sharding
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
 from dinosaur import time_integration
@@ -46,14 +48,6 @@ except RuntimeError:
   # if it already has enough devices; `IntegrationTest.setUp` checks.
   pass
 
-
-# A sharded grid pads its nodal axes by default (to a multiple of 8 per shard),
-# and the semi-Lagrangian interpolation then all-gathers the latitude axis. The
-# nearest-neighbour halo exchange needs the unpadded grid, which is requested
-# with `nodal_shape_multiple=1`.
-_UNPADDED_FAST_HARMONICS = functools.partial(
-    spherical_harmonic.FastSphericalHarmonics, nodal_shape_multiple=1
-)
 
 # Window half-width of the out-of-window test, and the displacement range (in
 # grid cells) of its departure points: beyond the window, by up to 2S + 3.
@@ -190,7 +184,7 @@ def trim_state(state, distributed_coords):
   return pytree_utils.tree_map_over_nonscalars(f, state)
 
 
-class IntegrationTest(absltest.TestCase):
+class IntegrationTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -417,13 +411,6 @@ class IntegrationTest(absltest.TestCase):
     ref_gather_out = to_unpadded_nodal(
         make_sl_sim_fn(coords, method='gather')(init_state)
     )
-    ref_matmul_out = to_unpadded_nodal(
-        make_sl_sim_fn(coords, method='matmul')(init_state)
-    )
-    with self.subTest('gather vs matmul unsharded'):
-      assert_states_close(
-          ref_gather_out, ref_matmul_out, rtol=2e-4, range_tol=2e-4, atol=1e-5
-      )
 
     mesh_shapes = [
         ('vertical_halo_ppermute', (2, 1, 1)),
@@ -442,13 +429,70 @@ class IntegrationTest(absltest.TestCase):
         dist_init = pad_sl_state(init_state, dist_coords)
         dist_out = make_sl_sim_fn(dist_coords)(dist_init)
         dist_nodal = to_unpadded_nodal(dist_out, dist_coords)
+        # Sharding changes the rounding of the departure points. The limiter has
+        # different bounds on the two sides of a cell boundary, so a point next
+        # to one may change by more than rounding.
         assert_states_close(
-            ref_matmul_out, dist_nodal, rtol=1e-4, range_tol=1e-4, atol=1e-5
+            ref_gather_out, dist_nodal, rtol=1e-4, range_tol=1e-3, atol=1e-5
         )
         for tr_name in nodal_tracer_names:
           self.assertGreaterEqual(
               float(np.min(np.asarray(dist_nodal.tracers[tr_name]))), -1e-7
           )
+
+  def test_mass_fixed_tracers_distributed(self):
+    for mesh_shape in [(2, 2, 2), (1, 6, 1), (1, 1, 6)]:
+      with self.subTest(mesh_shape=mesh_shape):
+        self._test_mass_fixed_tracers_distributed(mesh_shape)
+
+  def _test_mass_fixed_tracers_distributed(self, mesh_shape):
+    physics_specs = units.SimUnits.from_si()
+    num_devices = int(np.prod(mesh_shape))
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:num_devices]).reshape(mesh_shape),
+        axis_names=['z', 'x', 'y'],
+    )
+    coords = coordinate_systems.CoordinateSystem(
+        spherical_harmonic.Grid.T21(
+            spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+            radius=physics_specs.radius,
+        ),
+        sigma_coordinates.SigmaCoordinates.equidistant(8),
+        spmd_mesh=mesh,
+    )
+    grid = coords.horizontal
+    if mesh_shape != (2, 2, 2):
+      self.assertNotEqual(grid.nodal_padding, (0, 0))
+    init_state_fn, features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state = init_state_fn()
+    tracer = primitive_equations_states.gaussian_scalar(coords, physics_specs)
+    state.tracers = {'tracer': jnp.maximum(grid.to_nodal(tracer), 0.0)}
+    equation = primitive_equations.SemiLagrangianPrimitiveEquations(
+        features[xarray_utils.REF_TEMP_KEY],
+        primitive_equations.truncated_modal_orography(
+            features[xarray_utils.OROGRAPHY], coords
+        ),
+        coords,
+        physics_specs,
+        nodal_tracers=('tracer',),
+        mass_fixed_tracers=('tracer',),
+        monotone_tracers=True,
+        vertical_interpolation_order='cubic',
+    )
+    dt = physics_specs.nondimensionalize(30 * scales.units.minute)
+    step = time_integration.semi_lagrangian_crank_nicolson_rk2(equation, dt)
+
+    def mean(state):
+      surface_pressure = grid.to_nodal(state.log_surface_pressure)
+      mass = np.exp(np.asarray(surface_pressure, np.float64))
+      mass = (mass * grid.quadrature_weights)[:, : grid.longitude_nodes]
+      tracer = np.asarray(state.tracers['tracer'])[:, : grid.longitude_nodes]
+      return np.sum(tracer.mean(axis=0) * mass) / np.sum(mass)
+
+    final = jax.jit(step)(coords.with_dycore_sharding(state))
+    np.testing.assert_allclose(mean(final), mean(state), rtol=1e-5)
 
   def test_semi_lagrangian_hybrid_distributed_and_grad(self):
     physics_specs = units.SimUnits.from_si()
@@ -460,7 +504,7 @@ class IntegrationTest(absltest.TestCase):
     def build_hybrid_coords(mesh):
       return coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T31(
-              spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS,
+              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
               radius=physics_specs.radius,
           ),
           hybrid_levels,
@@ -499,7 +543,6 @@ class IntegrationTest(absltest.TestCase):
           nodal_tracers=('aerosol_0', 'aerosol_1'),
           monotone_tracers=True,
           vertical_interpolation_order='cubic',
-          interpolation_method='matmul',
       )
       step_fn = time_integration.semi_lagrangian_crank_nicolson_rk2(
           eq, time_step=dt
@@ -573,7 +616,7 @@ class IntegrationTest(absltest.TestCase):
     def build_coords(mesh):
       return coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T31(
-              spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS
+              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
           ),
           sigma_coordinates.SigmaCoordinates.equidistant(num_layers),
           spmd_mesh=mesh,
@@ -615,23 +658,23 @@ class IntegrationTest(absltest.TestCase):
         max_vertical_shift=shift,
     )
 
-    def run(c, method, pad):
+    def run(c, pad):
       g = c.horizontal
       interp_3d = semi_lagrangian.interpolate_3d(
           pad(fields), g, pad(lon), pad(sin_lat), pad(sigma), centers,
-          method=method, **kw,
+          method='gather', **kw,
       )
       interp_2d = semi_lagrangian.GridInterpolator(
-          g, 'cubic', 'quasi_monotone', method=method, max_lat_shift=shift
+          g, 'cubic', 'quasi_monotone', method='gather', max_lat_shift=shift
       )(pad(fields[0]), pad(lon), pad(sin_lat))
       dep = semi_lagrangian.departure_points_3d(
           pad(u), pad(v), pad(sigma_dot), c, 1.0, iterations=2,
-          method=method, max_lat_shift=shift, max_vertical_shift=shift,
+          method='gather', max_lat_shift=shift, max_vertical_shift=shift,
       )
       outs = (interp_3d, interp_2d, dep.cartesian, dep.sigma)
       return [np.asarray(x)[..., :nx, :ny] for x in outs]
 
-    ref = run(coords, 'gather', lambda x: x)
+    ref = run(coords, lambda x: x)
     unclamped = semi_lagrangian.interpolate_3d(
         fields, grid, lon, sin_lat, sigma, centers, method='gather',
         **(kw | dict(max_lat_shift=None, max_vertical_shift=None)),
@@ -654,29 +697,27 @@ class IntegrationTest(absltest.TestCase):
           widths = [(0, 0)] * (x.ndim - 2) + [(0, px), (0, py)]
           return jnp.pad(x, widths, mode='edge')
 
-        out = run(dist_coords, None, pad)
+        out = run(dist_coords, pad)
         for o, r in zip(out, ref):
           np.testing.assert_allclose(
               o, r, rtol=0, atol=2e-5 * float(np.max(np.abs(r)))
           )
 
-  def test_semi_lagrangian_z_sharded_level_blocks(self):
-    """A z-sharded 3-D interpolation matches the unsharded one on TPU layouts.
+  def test_semi_lagrangian_z_sharded(self):
+    """A z-sharded 3-D interpolation matches the unsharded one.
 
-    On TPU the 'matmul' method evaluates several query levels per block, with
-    one vertical window for the block. That window is wider than a single
-    level's, and on the first and last z-shard it must stay off the halo
-    levels the cyclic exchange fills from the opposite end of the column;
-    with a level count that is not a multiple of the block length the last
-    block also reaches past the shard's own levels.
+    On the first and last z-shard, no stencil may use the halo levels that the
+    cyclic exchange fills from the opposite end of the column.
     """
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     grid = spherical_harmonic.Grid.T21(**grid_kwargs)
     cases = [
         # (layers, z-shards, max_vertical_shift, vertical order)
         (32, 4, 6, 'cubic'),  # 8 levels per shard: exactly the halo width.
         (20, 2, 6, 'cubic'),  # 10 levels per shard.
-        (36, 4, 6, 'cubic'),  # 9 levels per shard: odd (ragged block of 2).
+        (36, 4, 6, 'cubic'),  # 9 levels per shard: odd.
         (40, 4, 6, 'cubic'),  # 10 levels per shard across interior shards.
         (32, 4, 6, 'linear'),
         (32, 4, 2, 'cubic'),
@@ -713,34 +754,117 @@ class IntegrationTest(absltest.TestCase):
             fields, grid, lon, sin_lat, sigma, centers, method='gather',
             limiter=limiter, limiter_bound_reference=reference, **kw,
         )
-        for backend in ('cpu', 'tpu'):
-          with self.subTest(
-              layers=layers, z_shards=z_shards, shift=shift,
-              vertical_order=vertical_order, limiter=limiter, backend=backend,
-          ):
-            # The platform is read off the mesh's devices, which are CPUs
-            # here: `target_platform` is what selects the TPU layouts.
-            with mock.patch.object(
-                lagrange_interpolation,
-                'target_platform',
-                return_value=backend,
-            ):
-              jax.clear_caches()
-              actual = semi_lagrangian.interpolate_3d(
-                  fields, dist_grid, lon, sin_lat, sigma, centers,
-                  method='matmul', limiter=limiter,
-                  limiter_bound_reference=reference, **kw,
-              )
-            np.testing.assert_allclose(
-                actual, expected, rtol=0,
-                atol=2e-5 * float(np.max(np.abs(expected))),
-            )
-    jax.clear_caches()
+        with self.subTest(
+            layers=layers, z_shards=z_shards, shift=shift,
+            vertical_order=vertical_order, limiter=limiter,
+        ):
+          actual = semi_lagrangian.interpolate_3d(
+              fields, dist_grid, lon, sin_lat, sigma, centers, method='gather',
+              limiter=limiter, limiter_bound_reference=reference, **kw,
+          )
+          np.testing.assert_allclose(
+              actual, expected, rtol=0,
+              atol=2e-5 * float(np.max(np.abs(expected))),
+          )
+
+  @parameterized.parameters(
+      dict(shape=(1, 1, 4), layers=12, shift=2),
+      dict(shape=(1, 2, 2), layers=12, shift=2),
+      # Halos of levels, and all levels if the halo doesn't fit.
+      dict(shape=(2, 1, 2), layers=12, shift=2),
+      dict(shape=(4, 1, 1), layers=12, shift=2),
+      # A number of levels that is not a multiple of the shards.
+      dict(shape=(2, 1, 1), layers=7, shift=1),
+      dict(shape=(2, 1, 2), layers=12, shift=None),
+      # Padding of latitudes, and of longitudes.
+      dict(shape=(1, 1, 3), layers=12, shift=2),
+      dict(shape=(1, 3, 1), layers=12, shift=2),
+  )
+  def test_sharded_gather_gradients(self, shape, layers, shift):
+    """Values and gradients of 'gather' don't depend on the sharding."""
+    kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
+    grid = spherical_harmonic.Grid.T21(**kwargs)
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[: int(np.prod(shape))]).reshape(shape),
+        axis_names=['z', 'x', 'y'],
+    )
+    dist_grid = spherical_harmonic.Grid.T21(spmd_mesh=mesh, **kwargs)
+    vertical = sigma_coordinates.SigmaCoordinates.equidistant(layers)
+    rng = np.random.default_rng(0)
+    normal = lambda *shape: jnp.asarray(rng.standard_normal(shape), jnp.float32)
+    lon, sin_lat = grid.nodal_mesh
+    level_shape = (layers, *grid.nodal_shape)
+    queries = (
+        lon + 0.3 * normal(*level_shape),
+        jnp.sin(jnp.arcsin(sin_lat) + 0.1 * normal(*level_shape)),
+        vertical.centers[:, np.newaxis, np.newaxis]
+        + 0.8 / layers * normal(*level_shape),
+    )
+    fields = normal(3, *level_shape)
+    sigma_dot = normal(layers + 1, *grid.nodal_shape)
+    shifts = dict(max_lat_shift=shift, max_vertical_shift=shift)
+    reference = jnp.linspace(0, 3, layers)
+
+    def function(grid, fields, sigma_dot, reference, queries):
+      no_padding = (..., *(slice(n) for n in fields.shape[-2:]))
+
+      def pad(x):
+        padding = ((0, n) for n in grid.nodal_padding)
+        return jnp.pad(x, [(0, 0)] * (x.ndim - 2) + [*padding])
+
+      fields, sigma_dot, queries = jax.tree.map(
+          pad, (fields, sigma_dot, queries)
+      )
+      mixed = semi_lagrangian._interpolate_3d_mixed(
+          fields,
+          grid,
+          *queries,
+          vertical.centers,
+          limiter='quasi_monotone',
+          limited_channel_start=1,
+          trilinear_channel_start=2,
+          vertical_order='cubic',
+          limiter_bound_reference=reference,
+          method='gather',
+          **shifts,
+      )
+      midpoint = semi_lagrangian_gather.interpolate_3d_wind_and_sigma_dot(
+          fields,
+          sigma_dot,
+          grid,
+          *queries,
+          vertical.centers,
+          vertical.boundaries,
+          **shifts,
+      )
+      horizontal = semi_lagrangian.GridInterpolator(
+          grid, limiter='quasi_monotone', method='gather', max_lat_shift=shift
+      )(fields[0], *queries[:2])
+      return jax.tree.map(
+          lambda x: x[no_padding], (mixed, midpoint, horizontal)
+      )
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def run(grid, *args):
+      out, vjp = jax.vjp(functools.partial(function, grid), *args)
+      return out, vjp(jax.tree.map(jnp.cos, out))
+
+    args = (fields, sigma_dot, reference, queries)
+    expected = run(grid, *args)
+    actual = run(dist_grid, *args)
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+      np.testing.assert_allclose(
+          x, y, rtol=0, atol=1e-4 * float(np.max(np.abs(y)))
+      )
 
   def test_semi_lagrangian_mesh_with_non_spatial_axes(self):
     """Only spatial sharding selects the sharded interpolation."""
     layers = 8
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     grid = spherical_harmonic.Grid.T21(**grid_kwargs)
     centers = sigma_coordinates.SigmaCoordinates.equidistant(layers).centers
     lon, sin_lat, sigma = _displaced_queries(
@@ -765,10 +889,10 @@ class IntegrationTest(absltest.TestCase):
       batch_grid = spherical_harmonic.Grid.T21(
           spmd_mesh=mesh_of((2, 1, 1, 1)), **grid_kwargs
       )
-      self.assertIsNone(semi_lagrangian_matmul.spatial_mesh(batch_grid))
+      self.assertIsNone(semi_lagrangian_sharding.spatial_mesh(batch_grid))
       self.assertEqual(
-          semi_lagrangian._resolve_interpolation_method(None, batch_grid),
-          semi_lagrangian._resolve_interpolation_method(None, grid),
+          semi_lagrangian._implementation(None, batch_grid),
+          semi_lagrangian._implementation(None, grid),
       )
       actual = semi_lagrangian.interpolate_3d(
           fields, batch_grid, lon, sin_lat, sigma, centers, **kw
@@ -779,13 +903,7 @@ class IntegrationTest(absltest.TestCase):
       mixed_grid = spherical_harmonic.Grid.T21(
           spmd_mesh=mesh_of((2, 1, 1, 2)), **grid_kwargs
       )
-      self.assertIsNotNone(semi_lagrangian_matmul.spatial_mesh(mixed_grid))
-      self.assertEqual(
-          semi_lagrangian._resolve_interpolation_method(None, mixed_grid),
-          'matmul',
-      )
-      # The shard_map is manual over 'x' and 'y' only: the batch axis of the
-      # mesh stays under automatic sharding.
+      self.assertIsNotNone(semi_lagrangian_sharding.spatial_mesh(mixed_grid))
       actual = semi_lagrangian.interpolate_3d(
           fields, mixed_grid, lon, sin_lat, sigma, centers, **kw
       )
@@ -798,14 +916,27 @@ class IntegrationTest(absltest.TestCase):
       )(fields[0], lon, sin_lat)
       np.testing.assert_allclose(actual_2d, expected_2d, rtol=0, atol=2e-5)
 
+    with self.subTest('vmap over the batch axis'):
+      interpolate = lambda *args: semi_lagrangian.interpolate_3d(
+          args[0], mixed_grid, *args[1:], centers, **kw
+      )
+      args = [jnp.stack([x, x]) for x in (fields, lon, sin_lat, sigma)]
+      batched = jax.jit(jax.vmap(interpolate, spmd_axis_name='batch'))(*args)
+      for actual in batched:
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-5)
+
   def test_semi_lagrangian_step_with_batch_only_mesh(self):
     """A mesh that shards no spatial axis leaves the model step as it is."""
     physics_specs = units.SimUnits.from_si()
+    # By default, GPUs use FFTs only without a mesh.
+    harmonics = functools.partial(
+        spherical_harmonic.FastSphericalHarmonics, fourier_method='matmul'
+    )
 
     def build(mesh):
       coords = coordinate_systems.CoordinateSystem(
           spherical_harmonic.Grid.T21(
-              spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+              spherical_harmonics_impl=harmonics,
               radius=physics_specs.radius,
           ),
           sigma_coordinates.SigmaCoordinates.equidistant(8),
@@ -851,14 +982,19 @@ class IntegrationTest(absltest.TestCase):
           time_integration.semi_lagrangian_crank_nicolson_rk2(eq, dt)
       )(x)
 
+    # Other platforms compile the two programs differently, and divergence is
+    # sensitive to rounding.
+    range_tol = 1e-5 if jax.default_backend() == 'cpu' else 1e-2
     assert_states_close(
         step(batch_equation, batch_state), step(equation, state),
-        range_tol=1e-5,
+        range_tol=range_tol,
     )
 
   def test_semi_lagrangian_platform_follows_the_mesh(self):
     """The mesh's devices, not the default backend, pick the layouts."""
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     mesh = jax.sharding.Mesh(
         np.array(jax.devices()[:2]).reshape((1, 1, 2)),
         axis_names=['z', 'x', 'y'],
@@ -881,7 +1017,9 @@ class IntegrationTest(absltest.TestCase):
 
   def test_semi_lagrangian_zero_shift_sharded(self):
     """`max_*_shift=0` (a one-cell window) exchanges a wide enough halo."""
-    grid_kwargs = dict(spherical_harmonics_impl=_UNPADDED_FAST_HARMONICS)
+    grid_kwargs = dict(
+        spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics
+    )
     layers = 16
     grid = spherical_harmonic.Grid.T31(**grid_kwargs)
     centers = sigma_coordinates.SigmaCoordinates.equidistant(layers).centers
@@ -909,11 +1047,11 @@ class IntegrationTest(absltest.TestCase):
         dist_grid = spherical_harmonic.Grid.T31(spmd_mesh=mesh, **grid_kwargs)
         self.assertEqual(dist_grid.nodal_shape, grid.nodal_shape)
         actual_3d = semi_lagrangian.interpolate_3d(
-            fields, dist_grid, lon, sin_lat, sigma, centers, method='matmul',
+            fields, dist_grid, lon, sin_lat, sigma, centers, method='gather',
             vertical_order='cubic', max_lat_shift=0, max_vertical_shift=0,
         )
         actual_2d = semi_lagrangian.GridInterpolator(
-            dist_grid, 'cubic', method='matmul', max_lat_shift=0
+            dist_grid, 'cubic', method='gather', max_lat_shift=0
         )(fields[0], lon, sin_lat)
         np.testing.assert_allclose(actual_3d, expected_3d, rtol=0, atol=2e-5)
         np.testing.assert_allclose(actual_2d, expected_2d, rtol=0, atol=2e-5)
