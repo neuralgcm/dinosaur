@@ -42,6 +42,10 @@ Conventions:
 References:
   Bermejo, R. & Staniforth, A., 1992: The conversion of semi-Lagrangian
     advection schemes to quasi-monotone schemes. Mon. Wea. Rev., 120.
+  Bermejo, R. & Conde, J., 2002: A conservative quasi-monotone semi-Lagrangian
+    scheme. Mon. Wea. Rev., 130.
+  Diamantakis, M. & Flemming, J., 2014: Global mass fixer algorithms for
+    conservative tracer transport in the ECMWF model. Geosci. Model Dev., 7.
   Diamantakis, M., 2014: The semi-Lagrangian technique in atmospheric
     modelling. ECMWF Seminar on Numerical Methods.
   Diamantakis, M. & Váňa, F., 2022: A fast converging and concise algorithm
@@ -1106,6 +1110,46 @@ def transport_scalar(
       max_vertical_shift=max_vertical_shift,
   )
   return interpolator.grid.zero_nodal_padding(out)
+
+
+def bermejo_conde_correction(
+    high_order: Array,
+    low_order: Array,
+    excess: Array,
+    cell_mass: Array,
+) -> jnp.ndarray:
+  """Correction that removes excess mass where a transported field is uncertain.
+
+  The fixer of Bermejo & Conde (2002), with the weights used in the IFS
+  (Diamantakis & Flemming 2014, with β = 1): the correction is proportional to
+  the difference between the high-order and the low-order interpolation, where
+  this difference has the sign of the excess. This difference is large at sharp
+  features, where interpolation loses or creates most of the mass.
+
+  The corrected field stays between the two interpolations, so it is
+  non-negative and has no new extrema if they do. If that allows too small a
+  correction, the rest of the excess remains.
+
+  Args:
+    high_order: nodal values that will be corrected.
+    low_order: nodal values of a low-order interpolation of the same field.
+    excess: mass to remove (a scalar, negative to add mass).
+    cell_mass: mass of air in every cell, broadcastable to `high_order`.
+
+  Returns:
+    Values to add to `high_order`.
+  """
+  sign = jnp.where(excess < 0, -1, 1).astype(high_order.dtype)
+  excess = sign * excess
+  difference = jnp.maximum(sign * (high_order - low_order), 0)
+  capacity = jnp.sum(difference * cell_mass)
+  is_enough = capacity > excess
+  capacity = jnp.where(is_enough, capacity, 1)
+  # Without this scale, gradients divide by the square of the capacity, which
+  # can underflow in float32.
+  scale = jax.lax.stop_gradient(capacity)
+  fraction = (excess / scale) / (capacity / scale)
+  return -sign * jnp.where(is_enough, fraction, 1) * difference
 
 
 def planetary_velocity(r: Array, rotation_rate: float, radius: float) -> Array:

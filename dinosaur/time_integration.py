@@ -294,6 +294,43 @@ class SemiLagrangianImplicitExplicitODE:
     """
     raise NotImplementedError
 
+  def semi_lagrangian_transport_and_fixer(
+      self, state: PyTreeState, departure: Any
+  ) -> tuple[PyTreeState, Callable[[PyTreeState, PyTreeState], PyTreeState]]:
+    """Transports a state, and returns a function that corrects the step.
+
+    Time steppers use this for the last transport of a step. Equations can
+    override it to restore integrals that interpolation does not conserve. By
+    default nothing is corrected.
+
+    Args:
+      state: modal state-like pytree to transport.
+      departure: departure points from `departure_points`.
+
+    Returns:
+      `(transported, fixer)`: the result of `semi_lagrangian_transport`, and a
+      function of the states at the start and at the end of the step that
+      returns the corrected state at the end.
+    """
+    transported = self.semi_lagrangian_transport(state, departure)
+    return transported, lambda initial, final: final
+
+
+def _final_stage(
+    equation: SemiLagrangianImplicitExplicitODE,
+    initial: PyTreeState,
+    bracket: PyTreeState,
+    departure: Any,
+    arrival_terms: PyTreeState,
+    step_size: float,
+) -> PyTreeState:
+  """Last stage of a step from `initial`: transport, then an implicit solve."""
+  transported, fixer = equation.semi_lagrangian_transport_and_fixer(
+      bracket, departure
+  )
+  combined = tree_map(lambda t, n: t + step_size * n, transported, arrival_terms)
+  return fixer(initial, equation.implicit_inverse(combined, step_size))
+
 
 def _accepts_predictor_stage(
     equation: SemiLagrangianImplicitExplicitODE,
@@ -419,9 +456,7 @@ def _semi_lagrangian_rk2_from_first_stage(
     guess = departure1 if warm_start_corrector else None
     departure2 = equation.departure_points(v_mid, dt, initial_guess=guess)
     bracket2 = tree_map(lambda x, l, n: x + β * (l + n), x0, l0, n0)
-    transported = equation.semi_lagrangian_transport(bracket2, departure2)
-    combined = tree_map(lambda t, n: t + α * n, transported, n_star)
-    return equation.implicit_inverse(combined, α)
+    return _final_stage(equation, x0, bracket2, departure2, n_star, α)
 
   return step_fn
 
@@ -496,9 +531,7 @@ def semi_lagrangian_settls(
         n,
         n_prev,
     )
-    transported = equation.semi_lagrangian_transport(bracket, departure)
-    combined = tree_map(lambda t, ni: t + 0.5 * dt * ni, transported, n)
-    x_next = equation.implicit_inverse(combined, 0.5 * dt)
+    x_next = _final_stage(equation, x, bracket, departure, n, 0.5 * dt)
     if warm_start_departures:
       return (x_next, (n, v, departure))
     return (x_next, (n, v))
@@ -732,7 +765,7 @@ def compose_equations(
     else:
       transport_fn = base.semi_lagrangian_transport
 
-    return SemiLagrangianImplicitExplicitODE.from_functions(
+    composed = SemiLagrangianImplicitExplicitODE.from_functions(
         nonadvective_terms=nonadvective_fn,
         implicit_terms=base.implicit_terms,
         implicit_inverse=base.implicit_inverse,
@@ -741,6 +774,10 @@ def compose_equations(
         semi_lagrangian_transport=transport_fn,
         nonadvective_terms_and_velocities=nonadvective_and_velocities_fn,
     )
+    composed.semi_lagrangian_transport_and_fixer = (
+        base.semi_lagrangian_transport_and_fixer
+    )
+    return composed
 
   return ImplicitExplicitODE.from_functions(
       explicit_fn, implicit_explicit_equation.implicit_terms,

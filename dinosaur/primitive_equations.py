@@ -2422,16 +2422,16 @@ def _transport_state(
     vertical_nodes: semi_lagrangian.VerticalNodes,
     *,
     predictor_stage: bool,
-    with_low_order_tracers: bool,
+    low_order_tracers: Sequence[str] = (),
 ) -> tuple[State, dict[str, jnp.ndarray]]:
   """Transports a state; see the two `_semi_lagrangian_transport*` functions.
 
-  Returns `(state, low_order_nodal_tracers)`; the dict is empty unless
-  `with_low_order_tracers`.
+  Returns `(state, low_order_nodal_tracers)`; the dict holds the nodal tracers
+  in `low_order_tracers`.
   """
   passthrough_tracers = {}
   # The low-order fields need every nodal tracer transported.
-  if not with_low_order_tracers and _passive_tracers_skip_transport(
+  if not low_order_tracers and _passive_tracers_skip_transport(
       equation, predictor_stage=predictor_stage
   ):
     state, passthrough_tracers = _split_passive_tracers(equation, state)
@@ -2443,6 +2443,11 @@ def _transport_state(
   nodal_names = [
       name for name in state.tracers if name in equation.nodal_tracers
   ]
+  low_order_names = [name for name in nodal_names if name in low_order_tracers]
+  # The tracers with a low-order interpolation have to be the last ones.
+  nodal_names = [
+      name for name in nodal_names if name not in low_order_names
+  ] + low_order_names
   u, v = spherical_harmonic.vor_div_to_uv_nodal(
       grid, state.vorticity, state.divergence, clip=False
   )
@@ -2461,7 +2466,7 @@ def _transport_state(
           v,
           grid.to_nodal(state.temperature_variation),
           tracers,
-          num_low_order=len(nodal_names) if with_low_order_tracers else 0,
+          num_low_order=len(low_order_names),
       )
   )
   log_surface_pressure = _transport_log_surface_pressure(
@@ -2482,15 +2487,10 @@ def _transport_state(
   nodal_tracers = {
       name: tracers[num_modal + i] for i, name in enumerate(nodal_names)
   }
-  low_order_tracers = {
-      name: low_order[i]
-      for i, name in enumerate(nodal_names)
-      if with_low_order_tracers
-  }
   result = transported.replace(
       tracers={**transported.tracers, **nodal_tracers, **passthrough_tracers}
   )
-  return result, low_order_tracers
+  return result, dict(zip(low_order_names, low_order))
 
 
 def _semi_lagrangian_transport(
@@ -2526,7 +2526,6 @@ def _semi_lagrangian_transport(
       departure,
       vertical_nodes,
       predictor_stage=predictor_stage,
-      with_low_order_tracers=False,
   )
   return transported
 
@@ -2537,11 +2536,12 @@ def _semi_lagrangian_transport_with_low_order_tracers(
     state: State,
     departure: PrimitiveDeparturePoints,
     vertical_nodes: semi_lagrangian.VerticalNodes,
+    tracers: Sequence[str] | None,
 ) -> tuple[State, dict[str, jnp.ndarray]]:
   """Transports `state` and also interpolates its nodal tracers to low order.
 
   The first result is that of `_semi_lagrangian_transport`. The second holds,
-  for every tracer in `equation.nodal_tracers`, its trilinear (unlimited)
+  for every tracer in `tracers`, its trilinear (unlimited)
   interpolation at the same departure points. A tracer mass fixer of the
   Bermejo-Conde type weights its correction by the difference between the
   two interpolants; computing both here shares the stencil search and the
@@ -2552,6 +2552,8 @@ def _semi_lagrangian_transport_with_low_order_tracers(
     state: state-like pytree to transport.
     departure: departure points.
     vertical_nodes: vertical nodes the trajectories are expressed in.
+    tracers: names of the nodal tracers to interpolate to low order, by
+      default all of them.
 
   Returns:
     `(transported_state, low_order_nodal_tracers)`.
@@ -2562,8 +2564,83 @@ def _semi_lagrangian_transport_with_low_order_tracers(
       departure,
       vertical_nodes,
       predictor_stage=False,
-      with_low_order_tracers=True,
+      low_order_tracers=equation.nodal_tracers if tracers is None else tracers,
   )
+
+
+def _validate_mass_fixed_tracers(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+):
+  if not equation.mass_fixed_tracers:
+    return
+  if not set(equation.mass_fixed_tracers) <= set(equation.nodal_tracers):
+    raise ValueError(
+        'mass_fixed_tracers must be nodal_tracers, got '
+        f'{equation.mass_fixed_tracers=} and {equation.nodal_tracers=}'
+    )
+  if (
+      equation.interpolation_order == 'linear'
+      and equation.vertical_interpolation_order == 'linear'
+  ):
+    raise ValueError(
+        'mass_fixed_tracers requires cubic interpolation, because it corrects '
+        'the difference from linear interpolation'
+    )
+
+
+def _semi_lagrangian_transport_and_mass_fixer(
+    equation: SemiLagrangianPrimitiveEquations
+    | SemiLagrangianPrimitiveEquationsHybrid,
+    state: State,
+    departure: PrimitiveDeparturePoints,
+    layer_mass: Callable[[Array], Array],
+) -> tuple[State, Callable[[State, State], State]]:
+  """Transports `state`, and returns a function that restores tracer mass.
+
+  Transport moves tracers without the effect of divergence on the mass of the
+  layers, which is only complete after the implicit solve. So the mass is
+  compared between the start and the end of the step. It is relative to the mass
+  of the atmosphere, because the tracers should not make up for errors of that.
+
+  Args:
+    equation: the semi-Lagrangian equation.
+    state: state-like pytree to transport.
+    departure: departure points.
+    layer_mass: function that returns the mass per area of the layers for a
+      nodal surface pressure.
+
+  Returns:
+    `(transported_state, fixer)`, where `fixer` gets the states at the start
+    and at the end of the step.
+  """
+  grid = equation.coords.horizontal
+  names = [k for k in equation.mass_fixed_tracers if k in state.tracers]
+  transported, low_order = (
+      equation.semi_lagrangian_transport_with_low_order_tracers(
+          state, departure, names
+      )
+  )
+
+  def relative_cell_mass(x: State) -> Array:
+    surface_pressure = jnp.exp(grid.to_nodal(x.log_surface_pressure))
+    mass = layer_mass(surface_pressure) * grid.quadrature_weights
+    return (mass / jnp.sum(mass)).astype(surface_pressure.dtype)
+
+  def fixer(initial: State, final: State) -> State:
+    initial_mass = relative_cell_mass(initial)
+    final_mass = relative_cell_mass(final)
+    tracers = dict(final.tracers)
+    for k in names:
+      excess = jnp.sum(
+          transported.tracers[k] * final_mass - state.tracers[k] * initial_mass
+      )
+      tracers[k] = tracers[k] + semi_lagrangian.bermejo_conde_correction(
+          transported.tracers[k], low_order[k], excess, final_mass
+      )
+    return final.replace(tracers=tracers)
+
+  return transported, fixer
 
 
 @dataclasses.dataclass
@@ -2622,6 +2699,16 @@ class SemiLagrangianPrimitiveEquations(
       once per step where the dynamical coupling terms need them, so the
       coupling sees the spectrally truncated field while storage and
       transport stay nodal.
+    mass_fixed_tracers: names of the nodal tracers whose global mean every step
+      restores, with the fixer of Bermejo & Conde (see
+      `semi_lagrangian.bermejo_conde_correction`). Interpolation does not
+      conserve the mass of a tracer, and the quasi-monotone limiter
+      systematically creates mass at sharp minima. The fixer conserves the
+      mass-weighted mean, so the mass of a tracer still changes as much as
+      that of the atmosphere, which needs to be corrected in the surface
+      pressure. Sources from other equations (see
+      `time_integration.compose_equations`) are kept, but changes from step
+      filters are not corrected.
     terrain_smoothed_log_sp: if True (default), transport interpolates the
       smoothed variable `ln pₛ + Φₛ/(R·T̄)` instead of `ln pₛ`, and the
       static field's advection `v̄·∇(Φₛ/(R·T̄))` joins the explicit forcing,
@@ -2698,6 +2785,9 @@ class SemiLagrangianPrimitiveEquations(
   interpolation_order: str = dataclasses.field(default='cubic', kw_only=True)
   monotone_tracers: bool = dataclasses.field(default=False, kw_only=True)
   nodal_tracers: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
+  mass_fixed_tracers: tuple[str, ...] = dataclasses.field(
+      default=(), kw_only=True
+  )
   departure_iterations: int = dataclasses.field(default=1, kw_only=True)
   terrain_smoothed_log_sp: bool = dataclasses.field(
       default=True, kw_only=True
@@ -2722,6 +2812,7 @@ class SemiLagrangianPrimitiveEquations(
       raise ValueError(f'unknown {self.coriolis_mode=}')
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
+    _validate_mass_fixed_tracers(self)
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
     _validate_limits(self)
 
@@ -2737,6 +2828,10 @@ class SemiLagrangianPrimitiveEquations(
   explicit_terms = (
       time_integration.SemiLagrangianImplicitExplicitODE.explicit_terms
   )
+
+  def _layer_mass(self, surface_pressure: Array) -> Array:
+    thickness = self.coords.vertical.layer_thickness
+    return thickness[:, np.newaxis, np.newaxis] * surface_pressure
 
   @property
   def _vertical_nodes(self) -> semi_lagrangian.VerticalNodes:
@@ -2806,22 +2901,34 @@ class SemiLagrangianPrimitiveEquations(
       self,
       state: State,
       departure: PrimitiveDeparturePoints,
+      tracers: Sequence[str] | None = None,
   ) -> tuple[State, dict[str, jnp.ndarray]]:
     """Transports `state` and also interpolates its nodal tracers to low order.
 
     Args:
       state: modal state-like pytree to transport.
       departure: departure points from `departure_points`.
+      tracers: names of the nodal tracers to interpolate to low order, by
+        default all of them.
 
     Returns:
       `(transported, low_order_nodal_tracers)`: what
       `semi_lagrangian_transport` returns, and for every tracer in
-      `nodal_tracers` its trilinear, unlimited interpolation at the same
+      `tracers` its trilinear, unlimited interpolation at the same
       departure points (the low-order interpolant a Bermejo-Conde type mass
       fixer compares the transported tracer with).
     """
     return _semi_lagrangian_transport_with_low_order_tracers(
-        self, state, departure, self._vertical_nodes
+        self, state, departure, self._vertical_nodes, tracers
+    )
+
+  def semi_lagrangian_transport_and_fixer(
+      self, state: State, departure: PrimitiveDeparturePoints
+  ) -> tuple[State, Callable[[State, State], State]]:
+    if not self.mass_fixed_tracers:
+      return super().semi_lagrangian_transport_and_fixer(state, departure)
+    return _semi_lagrangian_transport_and_mass_fixer(
+        self, state, departure, self._layer_mass
     )
 
 
@@ -4339,6 +4446,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
   interpolation_order: str = dataclasses.field(default='cubic', kw_only=True)
   monotone_tracers: bool = dataclasses.field(default=False, kw_only=True)
   nodal_tracers: tuple[str, ...] = dataclasses.field(default=(), kw_only=True)
+  mass_fixed_tracers: tuple[str, ...] = dataclasses.field(
+      default=(), kw_only=True
+  )
   departure_iterations: int = dataclasses.field(default=1, kw_only=True)
   terrain_smoothed_log_sp: bool = dataclasses.field(
       default=True, kw_only=True
@@ -4363,6 +4473,7 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       raise ValueError(f'unknown {self.coriolis_mode=}')
     if self.vertical_interpolation_order not in ('linear', 'cubic'):
       raise ValueError(f'unknown {self.vertical_interpolation_order=}')
+    _validate_mass_fixed_tracers(self)
     semi_lagrangian.validate_interpolation_method(self.interpolation_method)
     _validate_limits(self)
 
@@ -4378,6 +4489,9 @@ class SemiLagrangianPrimitiveEquationsHybrid(
   explicit_terms = (
       time_integration.SemiLagrangianImplicitExplicitODE.explicit_terms
   )
+
+  def _layer_mass(self, surface_pressure: Array) -> Array:
+    return self.nondim_levels.layer_thickness(surface_pressure)
 
   @jax.named_call
   def nonadvective_terms(self, state: State) -> State:
@@ -4440,22 +4554,34 @@ class SemiLagrangianPrimitiveEquationsHybrid(
       self,
       state: State,
       departure: PrimitiveDeparturePoints,
+      tracers: Sequence[str] | None = None,
   ) -> tuple[State, dict[str, jnp.ndarray]]:
     """Transports `state` and also interpolates its nodal tracers to low order.
 
     Args:
       state: modal state-like pytree to transport.
       departure: departure points from `departure_points`.
+      tracers: names of the nodal tracers to interpolate to low order, by
+        default all of them.
 
     Returns:
       `(transported, low_order_nodal_tracers)`: what
       `semi_lagrangian_transport` returns, and for every tracer in
-      `nodal_tracers` its trilinear, unlimited interpolation at the same
+      `tracers` its trilinear, unlimited interpolation at the same
       departure points (the low-order interpolant a Bermejo-Conde type mass
       fixer compares the transported tracer with).
     """
     return _semi_lagrangian_transport_with_low_order_tracers(
-        self, state, departure, self._reference_vertical_nodes
+        self, state, departure, self._reference_vertical_nodes, tracers
+    )
+
+  def semi_lagrangian_transport_and_fixer(
+      self, state: State, departure: PrimitiveDeparturePoints
+  ) -> tuple[State, Callable[[State, State], State]]:
+    if not self.mass_fixed_tracers:
+      return super().semi_lagrangian_transport_and_fixer(state, departure)
+    return _semi_lagrangian_transport_and_mass_fixer(
+        self, state, departure, self._layer_mass
     )
 
 

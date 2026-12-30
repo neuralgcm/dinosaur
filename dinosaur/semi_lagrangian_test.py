@@ -440,6 +440,43 @@ class InterpolatorTest(parameterized.TestCase):
     self.assertGreaterEqual(np.min(np.asarray(values)), 0.0)
 
 
+class BermejoCondeCorrectionTest(parameterized.TestCase):
+
+  @parameterized.parameters(-1.0, 1.0)
+  def test_removes_excess_within_bounds(self, sign):
+    high = np.array([1.0, 2.0, 3.0, 4.0], np.float32)
+    low = np.array([1.0, 1.5, 3.5, 4.0], np.float32)
+    mass = np.array([1.0, 2.0, 4.0, 8.0], np.float32)
+    correct = lambda excess: semi_lagrangian.bermejo_conde_correction(
+        high, low, sign * excess, mass
+    )
+    with self.subTest('small excess'):
+      correction = correct(0.5)
+      np.testing.assert_allclose(np.sum(correction * mass), -sign * 0.5)
+      # Only one of the values is on the side that allows a correction.
+      changed = np.arange(4) == (1 if sign > 0 else 2)
+      np.testing.assert_array_equal(correction != 0, changed)
+    with self.subTest('large excess'):
+      corrected = high + correct(100.0)
+      self.assertTrue(np.all(corrected >= np.minimum(high, low)))
+      self.assertTrue(np.all(corrected <= np.maximum(high, low)))
+
+  @parameterized.parameters(0.0, 1e-25)
+  def test_gradients_of_small_or_equal_fields(self, scale):
+    high = scale * jnp.array([1.0, 2.0], jnp.float32)
+    low = scale * jnp.array([1.0, 1.5], jnp.float32)
+    mass = jnp.ones(2, jnp.float32)
+
+    def loss(high, low):
+      excess = 0.5 * jnp.sum((high - low) * mass)
+      return jnp.sum(
+          semi_lagrangian.bermejo_conde_correction(high, low, excess, mass)
+      )
+
+    gradients = jax.grad(loss, argnums=(0, 1))(high, low)
+    self.assertTrue(np.all(np.isfinite(gradients)))
+
+
 class MonotoneWindTransportTest(parameterized.TestCase):
 
   def _solid_body(self, grid):

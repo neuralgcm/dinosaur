@@ -1949,6 +1949,96 @@ class SemiLagrangianMoistAndTracerTest(parameterized.TestCase):
           abs(float(mass - initial_mass)) / float(initial_mass), 0.05
       )
 
+  @parameterized.product(
+      hybrid=[False, True],
+      stepper=['rk2', 'settls'],
+  )
+  def test_mass_fixed_tracers(self, hybrid, stepper):
+    sources = {'sharp': 0.0, 'offset': 0.0, 'constant': 0.0, 'with_source': 0.1}
+    equation, state, ref_temps, orography = self._setup(
+        monotone_tracers=True,
+        vertical_interpolation_order='cubic',
+        nodal_tracers=(*sources, 'not_fixed'),
+        mass_fixed_tracers=tuple(sources),
+    )
+    if hybrid:
+      levels = hybrid_coordinates.HybridCoordinates.analytic_levels(
+          8, sigma_exponent=1.5, stretch_exponent=0.5
+      )
+      coords = dataclasses.replace(equation.coords, vertical=levels)
+      equation = primitive_equations.SemiLagrangianPrimitiveEquationsHybrid(
+          ref_temps,
+          orography,
+          coords,
+          equation.physics_specs,
+          monotone_tracers=True,
+          vertical_interpolation_order='cubic',
+          nodal_tracers=equation.nodal_tracers,
+          mass_fixed_tracers=equation.mass_fixed_tracers,
+      )
+    grid = equation.coords.horizontal
+    sharp = primitive_equations_states.gaussian_scalar(
+        equation.coords, equation.physics_specs, perturbation_radius=0.1
+    )
+    sharp = jnp.maximum(grid.to_nodal(sharp), 0.0)
+    state.tracers = {
+        'sharp': sharp,
+        'offset': 1 + 0.02 * sharp,
+        'constant': jnp.ones_like(sharp),
+        'with_source': sharp,
+        'not_fixed': sharp,
+    }
+    dt = self._nondim_minutes(equation.physics_specs, 30)
+
+    def source_terms(state):
+      zeros = jax.tree_util.tree_map(jnp.zeros_like, state)
+      rates = {k: sources.get(k, 0.0) / dt for k in state.tracers}
+      tracers = {k: r * jnp.ones_like(sharp) for k, r in rates.items()}
+      return zeros.replace(tracers=tracers, sim_time=None)
+
+    composed = time_integration.compose_equations(
+        [equation, time_integration.ExplicitODE.from_functions(source_terms)]
+    )
+    if stepper == 'rk2':
+      step = time_integration.semi_lagrangian_crank_nicolson_rk2(composed, dt)
+    else:
+      carry = time_integration.semi_lagrangian_settls_init(composed, dt)(state)
+      settls = time_integration.semi_lagrangian_settls(composed, dt)
+      step = lambda x: settls((x, carry[1]))[0]
+
+    def mean(state, tracer):
+      surface_pressure = jnp.exp(grid.to_nodal(state.log_surface_pressure))
+      layers = np.asarray(equation._layer_mass(surface_pressure), np.float64)
+      mass = layers * grid.quadrature_weights
+      return np.sum(np.asarray(tracer) * mass) / np.sum(mass)
+
+    final = jax.jit(step)(state)
+    with self.subTest('mean is restored'):
+      for name in ('sharp', 'offset'):
+        initial_mean = mean(state, state.tracers[name])
+        final_mean = mean(final, final.tracers[name])
+        np.testing.assert_allclose(final_mean, initial_mean, rtol=1e-6)
+      not_fixed = mean(final, final.tracers['not_fixed'])
+      self.assertGreater(abs(not_fixed / mean(state, sharp) - 1), 1e-3)
+    with self.subTest('sources are kept'):
+      source = (final.tracers['with_source'] - final.tracers['sharp']).mean()
+      np.testing.assert_allclose(source, 0.1, rtol=1e-3)
+    with self.subTest('constant is preserved'):
+      np.testing.assert_allclose(final.tracers['constant'], 1.0, rtol=1e-6)
+    with self.subTest('no new extrema'):
+      self.assertGreaterEqual(final.tracers['sharp'].min(), 0.0)
+      self.assertLessEqual(final.tracers['sharp'].max(), sharp.max())
+
+  def test_mass_fixed_tracers_errors(self):
+    with self.assertRaisesRegex(ValueError, 'must be nodal_tracers'):
+      self._setup(mass_fixed_tracers=('tracer',))
+    with self.assertRaisesRegex(ValueError, 'requires cubic interpolation'):
+      self._setup(
+          nodal_tracers=('tracer',),
+          mass_fixed_tracers=('tracer',),
+          interpolation_order='linear',
+      )
+
   def test_nodal_tracer_consistent_with_modal_tracer(self):
     """For a well-resolved tracer, both storage formats evolve alike."""
     finals = {}
