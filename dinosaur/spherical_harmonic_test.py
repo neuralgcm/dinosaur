@@ -307,6 +307,15 @@ class GridTest(parameterized.TestCase):
     )
     self.assertEqual(padded.resolved_fourier_method, 'matmul')
 
+  @parameterized.parameters(32, 137, 256)
+  def testFourierMethodDefaultsOnGPU(self, wavenumbers):
+    # The default for stacking matmuls must not rule out the default FFTs.
+    harmonics = spherical_harmonic.FastSphericalHarmonics(
+        wavenumbers, wavenumbers + 1, 2 * wavenumbers, wavenumbers
+    )
+    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+      self.assertEqual(harmonics.resolved_fourier_method, 'fft')
+
   @parameterized.product(
       wavenumbers=(32, 137),
       latitude_spacing=('gauss', 'equiangular'),

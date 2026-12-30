@@ -699,16 +699,6 @@ class FastSphericalHarmonics(SphericalHarmonics):
         'matmul', 'fft'):
       raise ValueError(f'unknown {self.fourier_method=}')
 
-    if self.stacked_fourier_transforms is None and (
-        self.fourier_method is None or self.fourier_method == 'matmul'):
-      # it's faster to avoid explicitly stacking outputs from Fourier
-      # transforms, but only if we don't have to do additional multiplications
-      # on the MXU.
-      unstacked_matmuls = math.ceil(self.longitude_wavenumbers / 128)
-      stacked_matmuls = 2 * math.ceil(self.longitude_wavenumbers / 256)
-      stack = stacked_matmuls <= unstacked_matmuls
-      object.__setattr__(self, 'stacked_fourier_transforms', stack)
-
   @functools.cached_property
   def resolved_fourier_method(self) -> str:
     """Lazily resolves the fourier_method to a concrete value.
@@ -750,6 +740,18 @@ class FastSphericalHarmonics(SphericalHarmonics):
           f'got {self.nodal_padding[0]=} from {self.nodal_shape_multiple=}'
       )
     return method
+
+  @functools.cached_property
+  def _stack_fourier_matmuls(self) -> bool:
+    """Whether to stack the outputs of the matmul Fourier transforms."""
+    if self.stacked_fourier_transforms is not None:
+      return self.stacked_fourier_transforms
+    # it's faster to avoid explicitly stacking outputs from Fourier
+    # transforms, but only if we don't have to do additional multiplications
+    # on the MXU.
+    unstacked_matmuls = math.ceil(self.longitude_wavenumbers / 128)
+    stacked_matmuls = 2 * math.ceil(self.longitude_wavenumbers / 256)
+    return stacked_matmuls <= unstacked_matmuls
 
   @functools.cached_property
   def nodal_limits(self) -> tuple[int, int]:
@@ -855,7 +857,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
           nodes=self.longitude_nodes,
       )
       f = np.pad(f, [(0, nodal_pad_x), (0, modal_pad_x)])
-      if self.stacked_fourier_transforms:
+      if self._stack_fourier_matmuls:
         f = np.reshape(f, (-1, 2, f.shape[-1] // 2), order='F')
 
     _, wf = fourier.quadrature_nodes(self.longitude_nodes)
@@ -948,7 +950,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
     )
     if self.resolved_fourier_method == 'fft':
       x = self._inverse_fourier_fft(x)
-    elif self.stacked_fourier_transforms:
+    elif self._stack_fourier_matmuls:
       # note: on TPU, explicit matrix multiplication seems to be faster than
       # using an explicit FFT at the resolutions we use.
       x = jax.named_call(_transform_einsum, name='inv_fourier')(
@@ -970,7 +972,7 @@ class FastSphericalHarmonics(SphericalHarmonics):
       x = self._fourier_fft(x)
     else:
       x = self.basis.w * x
-      if self.stacked_fourier_transforms:
+      if self._stack_fourier_matmuls:
         x = jax.named_call(_transform_einsum, name='fwd_fourier')(
             'ism,...ij->...smj', self.basis.f, x, mesh, *einsum_args
         )
