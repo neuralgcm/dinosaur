@@ -441,7 +441,7 @@ class IntegrationTest(parameterized.TestCase):
           )
 
   def test_mass_fixed_tracers_distributed(self):
-    for mesh_shape in [(2, 2, 2), (1, 8, 1), (1, 1, 4)]:
+    for mesh_shape in [(2, 2, 2), (1, 6, 1), (1, 1, 6)]:
       with self.subTest(mesh_shape=mesh_shape):
         self._test_mass_fixed_tracers_distributed(mesh_shape)
 
@@ -453,7 +453,7 @@ class IntegrationTest(parameterized.TestCase):
         axis_names=['z', 'x', 'y'],
     )
     coords = coordinate_systems.CoordinateSystem(
-        spherical_harmonic.Grid.T31(
+        spherical_harmonic.Grid.T21(
             spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
             radius=physics_specs.radius,
         ),
@@ -461,8 +461,8 @@ class IntegrationTest(parameterized.TestCase):
         spmd_mesh=mesh,
     )
     grid = coords.horizontal
-    if mesh_shape == (1, 8, 1):
-      self.assertGreater(grid.nodal_padding[0], 0)
+    if mesh_shape != (2, 2, 2):
+      self.assertNotEqual(grid.nodal_padding, (0, 0))
     init_state_fn, features = primitive_equations_states.steady_state_jw(
         coords, physics_specs
     )
