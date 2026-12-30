@@ -15,15 +15,12 @@
 """Float64 tests for dinosaur.semi_lagrangian.
 
 Convergence-order measurements and gradient/finite-difference comparisons
-need double precision. JAX handles the x64 flag reliably only when set once
-at startup (toggling it mid-process interacts badly with cached compilations
-and already-created arrays), so — following the convention of
-`time_integration_test.py` and `spherical_harmonic_test.py` — these tests
-live in their own module that enables x64 at import time, rather than
-switching modes per-test inside `semi_lagrangian_test.py`.
+need double precision. These tests live in their own module, which enables
+x64 for all of them in `setUpModule`.
 """
 
 import functools
+import unittest
 from unittest import mock
 
 from absl.testing import absltest
@@ -44,8 +41,18 @@ import jax.numpy as jnp
 import numpy as np
 
 
-jax.config.update('jax_enable_x64', True)
 jax.config.parse_flags_with_absl()
+
+
+def setUpModule():
+  if jax.default_backend() == 'tpu':
+    raise unittest.SkipTest('XLA:TPU has no float64 FFTs')
+  jax.config.update('jax_enable_x64', True)
+
+
+def tearDownModule():
+  jax.config.update('jax_enable_x64', False)
+
 
 s_units = scales.units
 

@@ -15,6 +15,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from dinosaur import sigma_coordinates
 from dinosaur import spherical_harmonic
+import jax
 import numpy as np
 
 
@@ -160,6 +161,8 @@ class SigmaCoordinatesTest(parameterized.TestCase):
       self, test_function, integral_function, layers, grid_resolution, **_
   ):
     """Tests `sigma_integral` in the downward direction."""
+    # Errors of fine grids are close to rounding errors in float32.
+    self.enter_context(jax.enable_x64(True))
     grid = spherical_harmonic.Grid.with_wavenumbers(grid_resolution)
     lon, lat = grid.nodal_axes
     total_errors = []
@@ -200,6 +203,8 @@ class SigmaCoordinatesTest(parameterized.TestCase):
       self, test_function, integral_function, layers, grid_resolution, **_
   ):
     """Tests `sigma_integral` in the upward direction."""
+    # Errors of fine grids are close to rounding errors in float32.
+    self.enter_context(jax.enable_x64(True))
     grid = spherical_harmonic.Grid.with_wavenumbers(grid_resolution)
     lon, lat = grid.nodal_axes
     total_errors = []

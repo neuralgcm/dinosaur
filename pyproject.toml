@@ -15,12 +15,13 @@ authors = [
 ]
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 # TODO(shoyer): thin these down
 dependencies = [
-    "jax",
-    "jaxlib",
+    "jax>=0.10.0",
+    "jaxlib>=0.10.0",
     "numpy",
+    "opt-einsum",
     "pint",
     "scipy",
     "scikit-learn",

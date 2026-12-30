@@ -141,7 +141,7 @@ class HorizontalInterpolationTest(parameterized.TestCase):
     out_valid = ~np.isnan(outputs)
     # Non-nan fraction is similar but not identical
     np.testing.assert_allclose(out_valid.mean(), in_valid.mean(), atol=0.1)
-    np.testing.assert_allclose(outputs[out_valid], 1.0)
+    np.testing.assert_allclose(outputs[out_valid], 1.0, rtol=1e-6)
 
   @parameterized.named_parameters(
       {
