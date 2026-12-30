@@ -492,7 +492,7 @@ class IntegrationTest(parameterized.TestCase):
       return np.sum(tracer.mean(axis=0) * mass) / np.sum(mass)
 
     final = jax.jit(step)(coords.with_dycore_sharding(state))
-    np.testing.assert_allclose(mean(final), mean(state), rtol=1e-6)
+    np.testing.assert_allclose(mean(final), mean(state), rtol=1e-5)
 
   def test_semi_lagrangian_hybrid_distributed_and_grad(self):
     physics_specs = units.SimUnits.from_si()

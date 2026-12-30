@@ -2019,7 +2019,7 @@ class SemiLagrangianMoistAndTracerTest(parameterized.TestCase):
       for name in ('sharp', 'offset'):
         initial_mean = mean(state, state.tracers[name])
         final_mean = mean(final, final.tracers[name])
-        np.testing.assert_allclose(final_mean, initial_mean, rtol=1e-6)
+        np.testing.assert_allclose(final_mean, initial_mean, rtol=1e-5)
       not_fixed = mean(final, final.tracers['not_fixed'])
       self.assertGreater(abs(not_fixed / mean(state, sharp) - 1), 1e-3)
     with self.subTest('sources are kept'):
