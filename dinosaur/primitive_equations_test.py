@@ -770,6 +770,35 @@ class ExplicitTermsSplitTest(parameterized.TestCase):
     )
     return primitive, state
 
+  @parameterized.parameters('explicit_terms', 'explicit_nonadvective_terms')
+  def test_humidity_gradient_is_transformed_once(self, method):
+    primitive, state = self._make_equation_and_state(
+        humidity=True, variable_t_ref=True
+    )
+    jax.clear_caches()  # Cached traces would hide calls.
+    with mock.patch.object(
+        primitive_equations.PrimitiveEquationsSigma,
+        '_nodal_cos_lat_grad_humidity',
+        autospec=True,
+        side_effect=(
+            primitive_equations.PrimitiveEquationsSigma._nodal_cos_lat_grad_humidity
+        ),
+    ) as grad:
+      getattr(primitive, method)(state)
+    grad.assert_called_once()
+
+    aux_state = primitive_equations.compute_diagnostic_state_sigma(
+        state, primitive.coords
+    )
+    grad_q = primitive._nodal_cos_lat_grad_humidity(state)
+    for tendency in (
+        primitive.vorticity_tendency_due_to_humidity,
+        primitive.divergence_tendency_due_to_humidity,
+    ):
+      np.testing.assert_array_equal(
+          tendency(state, aux_state), tendency(state, aux_state, grad_q)
+      )
+
   @parameterized.parameters(
       dict(humidity=False, variable_t_ref=False),
       dict(humidity=False, variable_t_ref=True),

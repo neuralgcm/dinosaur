@@ -931,11 +931,18 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
         sharding=sharding,
     )
 
+  def _nodal_cos_lat_grad_humidity(self, state: State) -> tuple[Array, Array]:
+    """Returns nodal values of `cosθ · ∇q`."""
+    grid = self.coords.horizontal
+    q = self._get_specific_humidity(state)
+    return grid.to_nodal(grid.cos_lat_grad(q, clip=False))
+
   @jax.named_call
   def divergence_tendency_due_to_humidity(
       self,
       state: State,
       aux_state: Any,
+      nodal_cos_lat_grad_q: tuple[Array, Array] | None = None,
   ) -> Array:
     """Computes divergence tendencies from geopotential and pressure terms.
 
@@ -948,6 +955,8 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     Args:
       state: spectral state of the system for which tendencies are computed.
       aux_state: diagnostic state with pre-computed nodal values.
+      nodal_cos_lat_grad_q: optional nodal values of `cosθ · ∇q`, computed if
+        not given.
 
     Returns:
       Divergence tendencies induced by moisture in geopotential and pressure
@@ -977,9 +986,8 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     )
     # corresponds to the term that differentiates the spatially dependent part
     # of reference virtual temperature.
-    q_modal = self._get_specific_humidity(state)
-    cos_lat_grad_q = self.coords.horizontal.cos_lat_grad(q_modal, clip=False)
-    nodal_cos_lat_grad_q = self.coords.horizontal.to_nodal(cos_lat_grad_q)
+    if nodal_cos_lat_grad_q is None:
+      nodal_cos_lat_grad_q = self._nodal_cos_lat_grad_humidity(state)
     coefficient = self.T_ref * (physics_specs.R_vapor - physics_specs.R)
     nodal_dot_term = (
         coefficient
@@ -1017,12 +1025,12 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
       self,
       state: State,
       aux_state: Any,
+      nodal_cos_lat_grad_q: tuple[Array, Array] | None = None,
   ) -> Array:
     """Computes vorticity tendencies due to humidity."""
     physics_specs = self.physics_specs
-    q_modal = self._get_specific_humidity(state)
-    cos_lat_grad_q = self.coords.horizontal.cos_lat_grad(q_modal, clip=False)
-    nodal_cos_lat_grad_q = self.coords.horizontal.to_nodal(cos_lat_grad_q)
+    if nodal_cos_lat_grad_q is None:
+      nodal_cos_lat_grad_q = self._nodal_cos_lat_grad_humidity(state)
     nodal_cos_lat_grad_log_sp = aux_state.cos_lat_grad_log_sp
     coefficient = self.T_ref * (physics_specs.R_vapor - physics_specs.R)
     nodal_curl_term = (
@@ -1248,11 +1256,12 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     orography_tendency = self.orography_tendency()
 
     if self.humidity_key is not None:
+      grad_q = self._nodal_cos_lat_grad_humidity(state)
       humidity_vort_correction_tendency = (
-          self.vorticity_tendency_due_to_humidity(state, aux_state)
+          self.vorticity_tendency_due_to_humidity(state, aux_state, grad_q)
       )
       humidity_div_correction_tendency = (
-          self.divergence_tendency_due_to_humidity(state, aux_state)
+          self.divergence_tendency_due_to_humidity(state, aux_state, grad_q)
       )
       vorticity_dot += humidity_vort_correction_tendency
       divergence_dot += humidity_div_correction_tendency
@@ -1409,11 +1418,12 @@ class PrimitiveEquationsSigma(PrimitiveEquationsBase):
     )
     orography_tendency = self.orography_tendency()
     if self.humidity_key is not None:
+      grad_q = self._nodal_cos_lat_grad_humidity(state)
       vorticity_dot += self.vorticity_tendency_due_to_humidity(
-          state, aux_state
+          state, aux_state, grad_q
       )
       divergence_dot += self.divergence_tendency_due_to_humidity(
-          state, aux_state
+          state, aux_state, grad_q
       )
     dT_dt_reference = self.nodal_temperature_vertical_tendency(
         aux_state, include_advection=False
