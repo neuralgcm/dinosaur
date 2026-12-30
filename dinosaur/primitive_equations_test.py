@@ -1951,7 +1951,7 @@ class SemiLagrangianMoistAndTracerTest(parameterized.TestCase):
 
   @parameterized.product(
       hybrid=[False, True],
-      stepper=['rk2', 'settls'],
+      stepper=['rk2', 'settls', 'reversed_rk2'],
   )
   def test_mass_fixed_tracers(self, hybrid, stepper):
     sources = {'sharp': 0.0, 'offset': 0.0, 'constant': 0.0, 'with_source': 0.1}
@@ -1999,7 +1999,9 @@ class SemiLagrangianMoistAndTracerTest(parameterized.TestCase):
     composed = time_integration.compose_equations(
         [equation, time_integration.ExplicitODE.from_functions(source_terms)]
     )
-    if stepper == 'rk2':
+    if stepper == 'reversed_rk2':
+      composed = time_integration.TimeReversedSemiLagrangianODE(composed)
+    if stepper != 'settls':
       step = time_integration.semi_lagrangian_crank_nicolson_rk2(composed, dt)
     else:
       carry = time_integration.semi_lagrangian_settls_init(composed, dt)(state)
@@ -2022,7 +2024,8 @@ class SemiLagrangianMoistAndTracerTest(parameterized.TestCase):
       self.assertGreater(abs(not_fixed / mean(state, sharp) - 1), 1e-3)
     with self.subTest('sources are kept'):
       source = (final.tracers['with_source'] - final.tracers['sharp']).mean()
-      np.testing.assert_allclose(source, 0.1, rtol=1e-3)
+      expected = -0.1 if stepper == 'reversed_rk2' else 0.1
+      np.testing.assert_allclose(source, expected, rtol=1e-3)
     with self.subTest('constant is preserved'):
       np.testing.assert_allclose(final.tracers['constant'], 1.0, rtol=1e-6)
     with self.subTest('no new extrema'):

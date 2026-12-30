@@ -1134,14 +1134,16 @@ def bermejo_conde_correction(
     high_order: nodal values that will be corrected.
     low_order: nodal values of a low-order interpolation of the same field.
     excess: mass to remove (a scalar, negative to add mass).
-    cell_mass: mass of air in every cell, broadcastable to `high_order`.
+    cell_mass: mass of air in every cell, broadcastable to `high_order`, in the
+      units of `excess`.
 
   Returns:
     Values to add to `high_order`.
   """
   sign = jnp.where(excess < 0, -1, 1).astype(high_order.dtype)
   excess = sign * excess
-  difference = jnp.maximum(sign * (high_order - low_order), 0)
+  # Unlike `jnp.maximum`, `relu` has no gradient where the two are equal.
+  difference = jax.nn.relu(sign * (high_order - low_order))
   capacity = jnp.sum(difference * cell_mass)
   is_enough = capacity > excess
   capacity = jnp.where(is_enough, capacity, 1)

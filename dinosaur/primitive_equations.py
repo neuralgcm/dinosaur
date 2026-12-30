@@ -2596,7 +2596,7 @@ def _semi_lagrangian_transport_and_mass_fixer(
     departure: PrimitiveDeparturePoints,
     layer_mass: Callable[[Array], Array],
 ) -> tuple[State, Callable[[State, State], State]]:
-  """Transports `state`, and returns a function that restores tracer mass.
+  """Transports `state`, and returns a function that restores tracer means.
 
   Transport moves tracers without the effect of divergence on the mass of the
   layers, which is only complete after the implicit solve. So the mass is
@@ -2615,7 +2615,7 @@ def _semi_lagrangian_transport_and_mass_fixer(
     and at the end of the step.
   """
   grid = equation.coords.horizontal
-  names = [k for k in equation.mass_fixed_tracers if k in state.tracers]
+  names = equation.mass_fixed_tracers
   transported, low_order = (
       equation.semi_lagrangian_transport_with_low_order_tracers(
           state, departure, names
@@ -2625,6 +2625,7 @@ def _semi_lagrangian_transport_and_mass_fixer(
   def relative_cell_mass(x: State) -> Array:
     surface_pressure = jnp.exp(grid.to_nodal(x.log_surface_pressure))
     mass = layer_mass(surface_pressure) * grid.quadrature_weights
+    mass = grid.zero_nodal_padding(mass)
     return (mass / jnp.sum(mass)).astype(surface_pressure.dtype)
 
   def fixer(initial: State, final: State) -> State:
@@ -2632,11 +2633,15 @@ def _semi_lagrangian_transport_and_mass_fixer(
     final_mass = relative_cell_mass(final)
     tracers = dict(final.tracers)
     for k in names:
+      before, after = state.tracers[k], transported.tracers[k]
+      # Both masses sum to one, so subtracting a constant only reduces rounding
+      # errors, which would matter for well-mixed tracers.
+      offset = jax.lax.stop_gradient(jnp.mean(before))
       excess = jnp.sum(
-          transported.tracers[k] * final_mass - state.tracers[k] * initial_mass
+          (after - offset) * final_mass - (before - offset) * initial_mass
       )
       tracers[k] = tracers[k] + semi_lagrangian.bermejo_conde_correction(
-          transported.tracers[k], low_order[k], excess, final_mass
+          after, low_order[k], excess, final_mass
       )
     return final.replace(tracers=tracers)
 
@@ -2703,11 +2708,11 @@ class SemiLagrangianPrimitiveEquations(
       restores, with the fixer of Bermejo & Conde (see
       `semi_lagrangian.bermejo_conde_correction`). Interpolation does not
       conserve the mass of a tracer, and the quasi-monotone limiter
-      systematically creates mass at sharp minima. The fixer conserves the
-      mass-weighted mean, so the mass of a tracer still changes as much as
-      that of the atmosphere, which needs to be corrected in the surface
-      pressure. Sources from other equations (see
-      `time_integration.compose_equations`) are kept, but changes from step
+      systematically creates mass at sharp minima. What is conserved is the
+      mean weighted by the mass of air. The total mass of a tracer still
+      changes by the same factor as that of the atmosphere, which this does
+      not fix. Sources from other equations (see
+      `time_integration.compose_equations`) are kept. Changes from step
       filters are not corrected.
     terrain_smoothed_log_sp: if True (default), transport interpolates the
       smoothed variable `ln pₛ + Φₛ/(R·T̄)` instead of `ln pₛ`, and the

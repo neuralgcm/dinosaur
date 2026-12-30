@@ -179,6 +179,7 @@ class SemiLagrangianImplicitExplicitODE:
       nonadvective_terms_and_velocities: (
           Callable[[PyTreeState], tuple[PyTreeState, typing.Pytree]] | None
       ) = None,
+      semi_lagrangian_transport_and_fixer: Callable[..., Any] | None = None,
   ) -> SemiLagrangianImplicitExplicitODE:
     """Constructs a `SemiLagrangianImplicitExplicitODE` with given methods.
 
@@ -187,6 +188,8 @@ class SemiLagrangianImplicitExplicitODE:
     `nonadvective_terms_and_velocities` is optional: it must return what
     `nonadvective_terms` and `nodal_velocities` return, and defaults to
     calling them (see the method of that name).
+    `semi_lagrangian_transport_and_fixer` is optional too: by default, steps
+    are not corrected (see the method of that name).
     """
     ode = cls()
     ode.nonadvective_terms = nonadvective_terms
@@ -197,6 +200,10 @@ class SemiLagrangianImplicitExplicitODE:
     ode.semi_lagrangian_transport = semi_lagrangian_transport
     if nonadvective_terms_and_velocities is not None:
       ode.nonadvective_terms_and_velocities = nonadvective_terms_and_velocities
+    if semi_lagrangian_transport_and_fixer is not None:
+      ode.semi_lagrangian_transport_and_fixer = (
+          semi_lagrangian_transport_and_fixer
+      )
     return ode
 
   def nodal_velocities(self, state: PyTreeState) -> typing.Pytree:
@@ -664,6 +671,11 @@ class TimeReversedSemiLagrangianODE(SemiLagrangianImplicitExplicitODE):
     del predictor_stage
     return self.forward_eq.semi_lagrangian_transport(state, departure)
 
+  def semi_lagrangian_transport_and_fixer(
+      self, state: PyTreeState, departure: Any
+  ) -> tuple[PyTreeState, Callable[[PyTreeState, PyTreeState], PyTreeState]]:
+    return self.forward_eq.semi_lagrangian_transport_and_fixer(state, departure)
+
 
 @dataclasses.dataclass
 class TimeReversedImExODE(ImplicitExplicitODE):
@@ -765,7 +777,7 @@ def compose_equations(
     else:
       transport_fn = base.semi_lagrangian_transport
 
-    composed = SemiLagrangianImplicitExplicitODE.from_functions(
+    return SemiLagrangianImplicitExplicitODE.from_functions(
         nonadvective_terms=nonadvective_fn,
         implicit_terms=base.implicit_terms,
         implicit_inverse=base.implicit_inverse,
@@ -773,11 +785,10 @@ def compose_equations(
         departure_points=base.departure_points,
         semi_lagrangian_transport=transport_fn,
         nonadvective_terms_and_velocities=nonadvective_and_velocities_fn,
+        semi_lagrangian_transport_and_fixer=(
+            base.semi_lagrangian_transport_and_fixer
+        ),
     )
-    composed.semi_lagrangian_transport_and_fixer = (
-        base.semi_lagrangian_transport_and_fixer
-    )
-    return composed
 
   return ImplicitExplicitODE.from_functions(
       explicit_fn, implicit_explicit_equation.implicit_terms,

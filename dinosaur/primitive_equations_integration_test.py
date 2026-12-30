@@ -440,6 +440,60 @@ class IntegrationTest(parameterized.TestCase):
               float(np.min(np.asarray(dist_nodal.tracers[tr_name]))), -1e-7
           )
 
+  def test_mass_fixed_tracers_distributed(self):
+    for mesh_shape in [(2, 2, 2), (1, 8, 1), (1, 1, 4)]:
+      with self.subTest(mesh_shape=mesh_shape):
+        self._test_mass_fixed_tracers_distributed(mesh_shape)
+
+  def _test_mass_fixed_tracers_distributed(self, mesh_shape):
+    physics_specs = units.SimUnits.from_si()
+    num_devices = int(np.prod(mesh_shape))
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:num_devices]).reshape(mesh_shape),
+        axis_names=['z', 'x', 'y'],
+    )
+    coords = coordinate_systems.CoordinateSystem(
+        spherical_harmonic.Grid.T31(
+            spherical_harmonics_impl=spherical_harmonic.FastSphericalHarmonics,
+            radius=physics_specs.radius,
+        ),
+        sigma_coordinates.SigmaCoordinates.equidistant(8),
+        spmd_mesh=mesh,
+    )
+    grid = coords.horizontal
+    if mesh_shape == (1, 8, 1):
+      self.assertGreater(grid.nodal_padding[0], 0)
+    init_state_fn, features = primitive_equations_states.steady_state_jw(
+        coords, physics_specs
+    )
+    state = init_state_fn()
+    tracer = primitive_equations_states.gaussian_scalar(coords, physics_specs)
+    state.tracers = {'tracer': jnp.maximum(grid.to_nodal(tracer), 0.0)}
+    equation = primitive_equations.SemiLagrangianPrimitiveEquations(
+        features[xarray_utils.REF_TEMP_KEY],
+        primitive_equations.truncated_modal_orography(
+            features[xarray_utils.OROGRAPHY], coords
+        ),
+        coords,
+        physics_specs,
+        nodal_tracers=('tracer',),
+        mass_fixed_tracers=('tracer',),
+        monotone_tracers=True,
+        vertical_interpolation_order='cubic',
+    )
+    dt = physics_specs.nondimensionalize(30 * scales.units.minute)
+    step = time_integration.semi_lagrangian_crank_nicolson_rk2(equation, dt)
+
+    def mean(state):
+      surface_pressure = grid.to_nodal(state.log_surface_pressure)
+      mass = np.exp(np.asarray(surface_pressure, np.float64))
+      mass = (mass * grid.quadrature_weights)[:, : grid.longitude_nodes]
+      tracer = np.asarray(state.tracers['tracer'])[:, : grid.longitude_nodes]
+      return np.sum(tracer.mean(axis=0) * mass) / np.sum(mass)
+
+    final = jax.jit(step)(coords.with_dycore_sharding(state))
+    np.testing.assert_allclose(mean(final), mean(state), rtol=1e-6)
+
   def test_semi_lagrangian_hybrid_distributed_and_grad(self):
     physics_specs = units.SimUnits.from_si()
     num_layers = 16
